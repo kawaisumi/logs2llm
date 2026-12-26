@@ -1,0 +1,6 @@
+{"level":"info","time":1777629600000,"msg":"listening","port":3000}
+{"level":50,"time":1777629601000,"msg":"checkout failed","orderId":991,"err":{"type":"StripeError","message":"card_declined","stack":"StripeError: card_declined\n    at charge (/app/src/pay.js:31:9)\n    at checkout (/app/src/checkout.js:12:5)"}}
+{"level":"warn","timestamp":"2026-05-01T10:00:02Z","message":"slow query","duration_ms":2311,"table":"orders"}
+{"severity":"ERROR","@timestamp":"2026-05-01T10:00:03Z","message":"upstream returned an error","status":503}
+{"log":"2026-05-01 10:00:04 ERROR disk full on /data\n","stream":"stderr","time":"2026-05-01T10:00:04.1Z"}
+{"level":"error","msg":"cut off in the mid

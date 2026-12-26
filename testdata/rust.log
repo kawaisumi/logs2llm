@@ -1,0 +1,10 @@
+2026-05-01T10:00:00Z  INFO api: ready
+thread 'tokio-runtime-worker' panicked at src/orders.rs:88:14:
+called `Result::unwrap()` on an `Err` value: PoolTimedOut
+stack backtrace:
+   0: rust_begin_unwind
+             at /rustc/90b35a6/library/std/src/panicking.rs:645:5
+   1: api::orders::create
+             at ./src/orders.rs:88:14
+note: run with `RUST_BACKTRACE=full` for a verbose backtrace.
+2026-05-01T10:00:01Z  INFO api: ready

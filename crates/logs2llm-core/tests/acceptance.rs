@@ -1,0 +1,355 @@
+//! The acceptance criteria of the project. These must never regress.
+
+use logs2llm_core::{Analyzer, Change, Config, Format, Level, RenderOptions, Report, Side};
+use std::fmt::Write;
+use std::sync::LazyLock;
+use tiktoken_rs::CoreBPE;
+
+static EXACT: LazyLock<[CoreBPE; 2]> =
+    LazyLock::new(|| [tiktoken_rs::cl100k_base().unwrap(), tiktoken_rs::o200k_base().unwrap()]);
+
+fn real_tokens(s: &str) -> usize {
+    EXACT.iter().map(|t| t.encode_ordinary(s).len()).max().unwrap()
+}
+
+fn analyze_with(log: &[u8], config: Config) -> Report {
+    let mut a = Analyzer::new(config);
+    a.feed(log).unwrap();
+    a.finish()
+}
+
+fn analyze(log: &[u8]) -> Report {
+    analyze_with(log, Config::default())
+}
+
+fn render(r: &Report, max_tokens: usize, format: Format) -> String {
+    logs2llm_core::render(r, &RenderOptions { max_tokens, format, source: "app.log".into() })
+}
+
+fn diff(base: &str, incident: &str) -> Report {
+    let mut a = Analyzer::new(Config::default());
+    a.feed_side(base.as_bytes(), Side::Baseline).unwrap();
+    a.feed_side(incident.as_bytes(), Side::Incident).unwrap();
+    a.finish_diff()
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(format!("{}/../../testdata/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+}
+
+const NEEDLES: [&str; 3] = [
+    "2026-05-01 10:00:00 ERROR [exec-7] com.shop.Orders - could not reserve stock\ncom.shop.StockException: sku 77 locked\n\tat com.shop.Stock.reserve(Stock.java:61)\n\tat com.shop.Orders.place(Orders.java:19)\nCaused by: java.sql.SQLTransientException: lock wait timeout\n\tat com.shop.Db.query(Db.java:12)\n",
+    "Traceback (most recent call last):\n  File \"/srv/app/billing.py\", line 44, in charge\n    gateway.capture(invoice)\n  File \"/srv/app/gateway.py\", line 9, in capture\n    raise GatewayError(\"signature mismatch\")\ngateway.GatewayError: signature mismatch\n",
+    "panic: assignment to entry in nil map\n\ngoroutine 51 [running]:\nmain.(*Registry).add(0xc0000a4000, {0x1, 0x2})\n\t/srv/registry.go:27 +0x45\n",
+];
+const NEEDLE_LINES: [&str; 11] = [
+    "could not reserve stock",
+    "com.shop.StockException: sku 77 locked",
+    "com.shop.Stock.reserve(Stock.java:61)",
+    "Caused by: java.sql.SQLTransientException: lock wait timeout",
+    "com.shop.Db.query(Db.java:12)",
+    "gateway.GatewayError: signature mismatch",
+    "/srv/app/gateway.py\", line 9",
+    "/srv/app/billing.py\", line 44",
+    "panic: assignment to entry in nil map",
+    "main.(*Registry).add",
+    "/srv/registry.go:27",
+];
+
+/// `noise(i)` gives one line of background.
+fn haystack(lines: usize, noise: impl Fn(usize) -> String) -> String {
+    let mut s = String::new();
+    for i in 0..lines {
+        for (k, n) in NEEDLES.iter().enumerate() {
+            if i == lines * (2 * k + 1) / 7 + 13 {
+                s.push_str(n);
+            }
+        }
+        s.push_str(&noise(i));
+        s.push('\n');
+    }
+    s
+}
+
+fn assert_needles(r: &Report, max: usize) {
+    for format in [Format::Markdown, Format::Text] {
+        let out = render(r, max, format);
+        assert!(real_tokens(&out) < max, "{} tokens", real_tokens(&out));
+        for want in NEEDLE_LINES {
+            assert!(out.contains(want), "{want:?} missing in\n{out}");
+        }
+    }
+}
+
+#[test]
+fn needle_in_a_haystack() {
+    let log = haystack(500_000, |i| {
+        if i % 2 == 0 {
+            format!(
+                "2026-05-01 10:00:{:02} INFO [exec-{}] com.shop.Health - check {} ok in {}ms",
+                i % 60,
+                i % 9,
+                i,
+                i % 40
+            )
+        } else {
+            format!(
+                "10.0.{}.{} - - [01/May/2026:10:00:{:02} +0000] \"GET /api/items/{i} HTTP/1.1\" 200 {}",
+                i % 256,
+                i % 250,
+                i % 60,
+                i % 5000
+            )
+        }
+    });
+    assert_needles(&analyze(log.as_bytes()), 2000);
+}
+
+/// Unique garbage fills every template slot before the errors arrive.
+#[test]
+fn needles_survive_a_full_template_table() {
+    let word = |mut n: usize| {
+        let mut w = String::new();
+        for _ in 0..6 {
+            w.push((b'g' + (n % 19) as u8) as char);
+            n /= 19;
+        }
+        w
+    };
+    let log = haystack(60_000, |i| {
+        let mut s = String::from("INFO");
+        for k in 0..4 + i % 20 {
+            let _ = write!(s, " {}", word(i * 7919 + k * 104_729));
+        }
+        s
+    });
+    let r = analyze(log.as_bytes());
+    assert!(r.templates.len() <= 5000 + 7, "{}", r.templates.len());
+    assert_needles(&r, 2000);
+    let counted: u64 = r.templates.iter().map(|t| t.count).sum();
+    assert_eq!(counted, r.events, "overflowing events must still be counted");
+}
+
+#[test]
+fn stack_traces_stay_in_one_event() {
+    // file, events, text expected in the head or stack of the error event
+    let cases: [(&str, u64, &[&str]); 5] = [
+        (
+            "java.log",
+            3,
+            &["OrderException: payment", "Caused by: org.postgresql", "Detail: Process", "21 common frames"],
+        ),
+        ("python.log", 3, &["KeyError: 'user:42'", "During handling", "app.errors.ProfileMissing: 42"]),
+        ("go.log", 3, &["[signal SIGSEGV", "goroutine 34", "handleOrder", "goroutine 1 [IO wait]", "exit status 2"]),
+        (
+            "node.log",
+            3,
+            &["orders.js:42", "TypeError: Cannot", "computeTotal", "code: 'E_TOTAL'", "cart is empty", "Node.js v22"],
+        ),
+        ("rust.log", 3, &["PoolTimedOut", "stack backtrace", "api::orders::create", "note: run with"]),
+    ];
+    for (file, events, wants) in cases {
+        let r = analyze(&fixture(file));
+        assert_eq!(r.events, events, "{file}: {:#?}", r.templates);
+        let t = &r.templates[0];
+        assert!(t.level >= Level::Error, "{file}");
+        let all = format!("{}\n{}", t.sample, t.stack);
+        for w in wants {
+            assert!(all.contains(w), "{file}: {w:?} missing in\n{all}");
+        }
+    }
+}
+
+#[test]
+fn other_languages_keep_their_traces() {
+    let cases = [
+        (
+            "dotnet",
+            "Unhandled exception. System.InvalidOperationException: no stock\n ---> System.TimeoutException: db\n   at Shop.Db.Query() in /src/Db.cs:line 12\n   --- End of inner exception stack trace ---\n   at Shop.Orders.Place() in /src/Orders.cs:line 40\n",
+        ),
+        (
+            "ruby",
+            "/app/order.rb:12:in `place': no stock (RuntimeError)\n\tfrom /app/order.rb:30:in `run'\n\tfrom /app/main.rb:3:in `<main>'\n",
+        ),
+        (
+            "php",
+            "PHP Fatal error:  Uncaught RuntimeException: no stock in /app/order.php:12\nStack trace:\n#0 /app/main.php(3): place()\n#1 {main}\n  thrown in /app/order.php on line 12\n",
+        ),
+    ];
+    for (name, trace) in cases {
+        let r = analyze(format!("INFO start\n{trace}INFO end\n").as_bytes());
+        assert_eq!(r.events, 3, "{name}: {:#?}", r.templates);
+        let t = &r.templates[0];
+        assert!(t.level >= Level::Error, "{name}: {:?}", t.level);
+        assert_eq!(1 + t.stack.lines().count(), trace.lines().count(), "{name}");
+    }
+}
+
+/// Container runtimes stamp every physical line.
+#[test]
+fn stamped_stack_traces_stay_in_one_event() {
+    let mut log = String::new();
+    for (i, l) in String::from_utf8(fixture("java.log")).unwrap().lines().enumerate() {
+        let _ = writeln!(log, "2026-05-01T10:00:00.{i:09}Z stderr F {l}");
+    }
+    let r = analyze(log.as_bytes());
+    assert_eq!(r.events, 3, "{:#?}", r.templates);
+    // kubectl logs --timestamps and GitHub Actions
+    let r = analyze(log.replace("stderr F ", "").as_bytes());
+    assert_eq!(r.events, 3, "{:#?}", r.templates);
+    assert_eq!(r.templates[0].level, Level::Error);
+}
+
+#[test]
+fn same_message_with_different_causes_is_two_templates() {
+    let log = "2026-05-01 10:00:00 ERROR request failed\njava.io.IOException: a\n\tat a.B.c(B.java:1)\n2026-05-01 10:00:01 ERROR request failed\njava.lang.NullPointerException\n\tat a.B.d(B.java:9)\n";
+    assert_eq!(analyze(log.as_bytes()).templates.len(), 2);
+}
+
+#[test]
+fn diff_puts_new_and_surging_templates_first() {
+    let mut base = String::new();
+    let mut incident = String::new();
+    for i in 0..5000 {
+        let t = format!("2026-05-01 10:{:02}:{:02}", i / 60 % 60, i % 60);
+        for s in [&mut base, &mut incident] {
+            let _ = writeln!(s, "{t} INFO request {i} served");
+            if i % 7 == 0 {
+                let _ = writeln!(s, "{t} ERROR known flaky job {i} failed");
+            }
+            if i % 500 == 0 {
+                let _ = writeln!(s, "{t} WARN connection pool exhausted, waiting {i} ms");
+            }
+        }
+        if i < 490 {
+            let _ = writeln!(incident, "{t} WARN connection pool exhausted, waiting {i} ms");
+        }
+        if i % 1000 == 3 {
+            let _ = writeln!(incident, "{t} ERROR certificate for upstream expired");
+        }
+        if i == 4000 {
+            let _ = writeln!(incident, "{t} ERROR replica lag exceeds limit");
+        }
+        if i % 10 == 0 {
+            let _ = writeln!(incident, "{t} INFO feature flag refreshed");
+        }
+    }
+    let r = diff(&base, &incident);
+    let top: Vec<&str> = r.templates.iter().take(3).map(|t| t.template.as_str()).collect();
+    for want in ["certificate", "replica lag", "pool exhausted"] {
+        assert!(top.iter().any(|t| t.contains(want)), "{want} not in the top 3: {top:?}");
+    }
+    let surge = r.templates.iter().find(|t| t.template.contains("pool")).unwrap();
+    assert!(matches!(surge.change, Some(Change::Surge(x)) if x > 45.0 && x < 55.0), "{:?}", surge.change);
+    assert!(!r.templates.iter().any(|t| t.template.contains("flaky")), "unchanged errors are noise");
+}
+
+#[test]
+fn identical_logs_have_no_diff() {
+    let log = String::from_utf8(fixture("java.log")).unwrap();
+    let r = diff(&log, &log);
+    assert!(r.templates.is_empty());
+    assert!(render(&r, 500, Format::Markdown).contains("No new or surging"));
+    assert!(diff("", &log).is_diff);
+}
+
+/// The promise of --max-tokens, checked with real tokenizers.
+#[test]
+fn output_never_exceeds_the_budget() {
+    let mut logs: Vec<(String, Vec<u8>)> = Vec::new();
+    for f in [
+        "java.log",
+        "python.log",
+        "go.log",
+        "node.log",
+        "rust.log",
+        "app.ndjson",
+        "syslog.log",
+        "nginx.log",
+        "broken-utf8.log",
+    ] {
+        logs.push((f.into(), fixture(f)));
+    }
+    let mut many = |name: &str, line: &dyn Fn(u64) -> String| {
+        let body: Vec<String> = (0..400).map(line).collect();
+        logs.push((name.into(), body.join("\n").into_bytes()));
+    };
+    let mix = |i: u64| i.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (i << 7);
+    let word =
+        move |i: u64| format!("{:x}", mix(i)).chars().map(|c| ((c as u8 % 26) + b'a') as char).collect::<String>();
+    many("chinese", &|i| format!("ERROR 資料庫連線逾時：{} 使用者登入失敗，權限不足 {}", word(i), word(i * 3)));
+    many("hex", &|i| format!("ERROR {} {:016x}{:016x}", word(i), mix(i), mix(i + 1)));
+    many("symbols", &|i| format!("ERROR {} {{}}[]()<>!@#$%^&*~`|\\ ✅❌🚀 {}", word(i), "=-".repeat(i as usize % 30)));
+    many("json", &|i| {
+        format!(r#"{{"level":"error","msg":"{} fails","a":"{}","b":[1,2],"c":null}}"#, word(i), word(i + 9))
+    });
+    many("paths", &|i| format!("ERROR at C:\\Users\\{}\\x.dll /var/{}/{}.so", word(i), word(i + 1), word(i + 2)));
+    for (name, log) in &logs {
+        let r = analyze(log);
+        for max in [0, 1, 10, 20, 50, 100, 300, 1000, 4000] {
+            for format in [Format::Markdown, Format::Text, Format::Json] {
+                let out = render(&r, max, format);
+                let n = real_tokens(&out);
+                assert!(n <= max, "{name} {format:?}: {n} > {max}\n{out}");
+                if format == Format::Json && max >= 10 {
+                    serde_json::from_str::<serde_json::Value>(&out)
+                        .unwrap_or_else(|e| panic!("{name} {max}: {e}\n{out}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn budget_is_put_to_use() {
+    let log: String = (0..3000)
+        .map(|i| {
+            format!(
+                "ERROR {} broke\n",
+                "abcdefghij".repeat(1 + i % 3).chars().skip(i % 11).step_by(1 + i % 7).collect::<String>()
+            )
+        })
+        .collect();
+    let r = analyze(log.as_bytes());
+    let out = render(&r, 1500, Format::Markdown);
+    assert!(real_tokens(&out) > 900, "only {} tokens", real_tokens(&out));
+}
+
+#[test]
+fn json_fields_are_understood() {
+    let r = analyze(&fixture("app.ndjson"));
+    let find = |s: &str| r.templates.iter().find(|t| t.sample.contains(s)).unwrap_or_else(|| panic!("{s}"));
+    let t = find("checkout failed");
+    assert_eq!(t.level, Level::Error);
+    assert!(t.sample.contains("card_declined") && t.stack.contains("pay.js:31") && t.fields.contains("orderId=991"));
+    assert_eq!(find("slow query").level, Level::Warn);
+    assert!(find("status=503").first_seen.is_some());
+    assert_eq!(find("disk full").level, Level::Error);
+    assert_eq!(find("cut off").level, Level::Error);
+}
+
+#[test]
+fn min_level_filters() {
+    let r = analyze_with(&fixture("app.ndjson"), Config { min_level: Some(Level::Warn), ..Config::default() });
+    assert!(r.templates.iter().all(|t| t.level >= Level::Warn));
+    assert_eq!(r.events, 6);
+}
+
+#[test]
+fn bursts_are_located() {
+    let mut log = String::new();
+    for m in 0..60 {
+        for s in 0..60 {
+            let _ = writeln!(log, "2026-05-01 10:{m:02}:{s:02} INFO tick");
+            if m == 42 {
+                let _ = writeln!(log, "2026-05-01 10:{m:02}:{s:02} WARN queue is backing up");
+            }
+        }
+    }
+    let r = analyze(log.as_bytes());
+    let t = &r.templates[0];
+    assert!(t.template.contains("queue"));
+    let (at, _) = t.peak.expect("a burst");
+    let start = r.time_range.unwrap().0;
+    assert!(((at - start) / 60_000 - 42).abs() <= 1);
+}

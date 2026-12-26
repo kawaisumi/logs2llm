@@ -1,0 +1,13 @@
+2026-05-01 10:00:00,001 INFO  [main] com.shop.Application - Started Application in 3.2 seconds
+2026-05-01 10:00:05,120 ERROR [http-8080-exec-3] com.shop.OrderController - Order 8812 could not be placed
+com.shop.OrderException: payment step failed
+	at com.shop.OrderService.place(OrderService.java:87)
+	at com.shop.OrderController.create(OrderController.java:41)
+	at org.springframework.web.servlet.DispatcherServlet.doDispatch(DispatcherServlet.java:1089)
+	at java.base/java.lang.Thread.run(Thread.java:840)
+Caused by: org.postgresql.util.PSQLException: ERROR: deadlock detected
+  Detail: Process 4411 waits for ShareLock on transaction 9921.
+	at org.postgresql.core.v3.QueryExecutorImpl.receiveErrorResponse(QueryExecutorImpl.java:2725)
+	at com.shop.PaymentRepository.lock(PaymentRepository.java:33)
+	... 21 common frames omitted
+2026-05-01 10:00:06,000 INFO  [main] com.shop.Application - Heartbeat ok

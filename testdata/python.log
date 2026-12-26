@@ -1,0 +1,17 @@
+2026-05-01 10:00:00,001 INFO worker started
+2026-05-01 10:00:01,500 ERROR task failed
+Traceback (most recent call last):
+  File "/app/cache.py", line 20, in get
+    return self._data[key]
+           ~~~~~~~~~~^^^^^
+KeyError: 'user:42'
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/app/worker.py", line 12, in run
+    profile = load(uid)
+  File "/app/profile.py", line 55, in load
+    raise ProfileMissing(uid)
+app.errors.ProfileMissing: 42
+2026-05-01 10:00:02,000 INFO worker idle
