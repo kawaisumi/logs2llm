@@ -1,0 +1,18 @@
+[package]
+name = "logs2llm"
+description = "Compress huge logs into an LLM-ready error report that fits a token budget. Drain template clustering, stack trace folding, log diff."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+categories = ["command-line-utilities", "development-tools::debugging", "text-processing"]
+
+[dependencies]
+clap = { version = "4.5", features = ["derive"] }
+logs2llm-core = { path = "../logs2llm-core", version = "0.1.0" }
+
+[dev-dependencies]
+serde_json = "1"

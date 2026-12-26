@@ -1,0 +1,16 @@
+server listening on 3000
+/app/src/orders.js:42
+    throw new TypeError("Cannot read properties of undefined (reading 'total')");
+    ^
+
+TypeError: Cannot read properties of undefined (reading 'total')
+    at computeTotal (/app/src/orders.js:42:11)
+    at async handler (/app/src/server.js:10:3)
+    at process.processTicksAndRejections (node:internal/process/task_queues:95:5) {
+  code: 'E_TOTAL',
+  [cause]: Error: cart is empty
+      at loadCart (/app/src/cart.js:7:9)
+}
+
+Node.js v22.3.0
+server listening on 3000
