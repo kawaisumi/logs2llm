@@ -134,6 +134,12 @@ const STYLES: &[&str] = &[
     "K: []uint8{0x1, V}",
     "K = \"\"\"V\"\"\"",
     "K=V(\"x\")",
+    "K=abc(d)V",
+    "K=ab(c)-V",
+    "K=[ab]V",
+    "K=ab%26V&b=1",
+    "K='ab''V'",
+    "{k:'K',v:'V'}",
     "K: V.foo(\"a\")",
     "K=V(\")",
     "{'K': b'V'}",
@@ -284,6 +290,127 @@ fn ordinary_names_keep_their_values() {
     fail_on(lost, STYLES.len() * HARMLESS.len());
 }
 
+/// Values as password managers make them, from every printable symbol. All other
+/// tests use letters and digits, and so missed that `&` ended a password.
+#[test]
+fn no_piece_of_a_random_password_stays() {
+    // What cannot be told from the text around it: the quote of the notation, and
+    // a separator followed by a name or a string, as in "a&b=c" and "a","b", and
+    // a quote before the end of a tag or an escape.
+    const FORMS: &[(&str, &str)] = &[
+        ("password=V", ""),
+        ("password=V next=1", ""),
+        ("DB_PASSWORD=V", ""),
+        ("password: V", ""),
+        ("password = V", ""),
+        ("login --password V -v", ""),
+        ("login --password=V -v", ""),
+        ("token: Bearer V", ""),
+        ("- password: V", ""),
+        ("password=\"V\" next=1", "\"\\"),
+        ("password='V' next=1", "'\\"),
+        ("{\"password\":\"V\",\"b\":1}", "\"\\"),
+        ("{'password': 'V'}", "'\\"),
+        ("{password: V, b: 1}", ""),
+        ("GET /x?token=V&b=1", "&#%"),
+        ("password: Some(\"V\")", "\"\\"),
+        ("<password>V</password>", "<&"),
+    ];
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 20) as usize % n
+    };
+    let printable: Vec<u8> = (b'!'..=b'~').collect();
+    let common = b"abcdefghijkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!@#$%^&*(){}[],;".to_vec();
+    let count = if cfg!(debug_assertions) { 400 } else { 4000 };
+    let mut leaks = Vec::new();
+    let mut all = Vec::new();
+    for (form, not) in FORMS {
+        for i in 0..count {
+            let from = if i % 2 == 0 { &printable } else { &common };
+            let mut value: Vec<u8> = Vec::new();
+            while value.len() < 20 {
+                let b = from[next(from.len())];
+                let named = matches!(b, b'=' | b':') && value.iter().any(|b| b",;&".contains(b));
+                let string = matches!(b, b'"' | b'\'' | b'`') && value.last() == Some(&b',');
+                let quote = matches!(value.last(), Some(b'"' | b'\'' | b'`')) && matches!(b, b'>' | b'<' | b'\\');
+                if !not.as_bytes().contains(&b) && !named && !string && !quote {
+                    value.push(b);
+                }
+            }
+            all.push((form.replace('V', std::str::from_utf8(&value).unwrap()), String::from_utf8(value).unwrap()));
+        }
+    }
+    let shows = |out: &str, value: &str| (0..=value.len() - 5).any(|i| out.contains(&value[i..i + 5]));
+    for (text, value) in &all {
+        let clean = logs2llm_core::redact::redact(text.as_bytes());
+        let clean = String::from_utf8_lossy(&clean);
+        if shows(&clean, value) {
+            leaks.push(format!("{text}  ->  {clean}"));
+        }
+    }
+    // A sample through the whole program.
+    for (text, value) in all.iter().step_by(count / 8 + 1) {
+        for out in outputs(&format!("ERROR {text}\nINFO bye\n")) {
+            if shows(&out, value) {
+                leaks.push(format!("in a report: {text}"));
+            }
+        }
+    }
+    fail_on(leaks, all.len());
+}
+
+/// Whatever a line leaves open, the stack and the errors below it stay.
+#[test]
+fn nothing_hides_the_cause() {
+    const OPEN: &[&str] = &[
+        "K: f(",
+        "K: Foo {",
+        "K: x.decode( failed",
+        "K: {",
+        "K: [",
+        "K: |",
+        "K:",
+        "K=\"",
+        "K='",
+        "K: Some(\"",
+        "<K>",
+        "--K \\",
+        "K: Some(",
+        "K = \"\"\"",
+        "K={\"a\":",
+    ];
+    let java: String = (0..30).map(|i| format!("\tat com.shop.Pay{i}.run(Pay.java:{i})\n")).collect();
+    let python = "  File \"/app/pay.py\", line 3, in run\n    charge()\n  File \"/app/pay.py\", line 9, in charge\n";
+    let mut hidden = Vec::new();
+    for open in OPEN {
+        for name in ["token", "bad password"] {
+            for (below, keep) in [
+                (&java[..], "com.shop.Pay"),
+                (python, "pay.py"),
+                ("  Error: disk full\n", "disk full"),
+                ("  java.io.IOException: disk full\n", "disk full"),
+                ("  FATAL disk full\n", "disk full"),
+                ("Caused by: x.DiskException: disk full\n", "disk full"),
+            ] {
+                for head in ["ERROR ", "2026-05-01 10:00:01 ERROR java.lang.IllegalStateException: "] {
+                    let log = format!("{head}{}\n{below}INFO bye\n", fill(open, name, ""));
+                    // Some reports are too short for a stack, whatever stands above it.
+                    let calm = outputs(&format!("{head}all fine\n{below}INFO bye\n"));
+                    let mut pairs = calm.iter().zip(outputs(&log));
+                    if let Some(k) = pairs.position(|(calm, o)| calm.contains(keep) && !o.contains(keep)) {
+                        hidden.push(format!("{log:?} in output {k}"));
+                    }
+                }
+            }
+        }
+    }
+    fail_on(hidden, OPEN.len() * 24);
+}
+
 /// The same through the whole program, with a sample of the names.
 #[test]
 fn every_style_in_every_report() {
@@ -416,7 +543,8 @@ fn time_grows_linearly() {
         "{\"level\":\"error\",\"msg\":\"@\"}\n",
         "password:\n  \"@\n",
     ];
-    let units: Vec<String> = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ").collect();
+    let pem = ["BEGIN", "END"].map(|s| format!("-----{s} PRIVATE KEY----- "));
+    let units: Vec<String> = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ").chain(pem).collect();
     let jobs: Vec<(&str, &String)> =
         places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).step_by(step).collect();
     let queue = std::sync::Mutex::new(jobs);
