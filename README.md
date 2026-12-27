@@ -122,8 +122,9 @@ Logs contain credentials, and this report is meant to be shared. Before anything
 passwords, API keys, tokens, cookies, authorization headers, private keys, credentials in URLs, e-mail addresses and card
 numbers. It has no network code and writes no files.
 
-Pattern matching cannot recognize every secret. It will miss a password that appears without any hint, and it keeps IP
-addresses, host names and user names. Read a report before you publish it. See [SECURITY.md](SECURITY.md).
+**Masking is best effort.** Pattern matching cannot recognize every secret. It will miss a password that appears without any
+hint, and unusual notations or secrets spread over several lines can get through. It keeps IP addresses, host names and user
+names. Read a report before you publish it. See [SECURITY.md](SECURITY.md).
 
 ## The token limit
 
