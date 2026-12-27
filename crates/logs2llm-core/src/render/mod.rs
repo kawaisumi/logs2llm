@@ -5,7 +5,7 @@ use crate::diff::Change;
 use crate::ingest::time;
 use crate::slots::show_number;
 use crate::stack::{cause, clip, fold};
-use crate::{ExcerptLine, FieldReport, Level, Report, TemplateReport};
+use crate::{ExcerptLine, FieldReport, Level, Report, Shift, TemplateReport, Zone};
 use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
@@ -64,7 +64,7 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     let mut items =
         plan(important, noise, budget.saturating_sub(fixed), |i, d| counter.count(&r.item(order[i], d, 88)) + 2);
     for (i, d) in &mut items {
-        *d = r.useful(order[*i], *d);
+        *d = r.useful(order[*i], *d, &excerpt);
         *i = order[*i];
     }
     order.clear();
@@ -128,7 +128,12 @@ impl Renderer<'_> {
     /// excerpt already shows is left out.
     fn order(&self, excerpt: &[&ExcerptLine]) -> (Vec<usize>, usize) {
         let r = self.report;
-        let shown = |t: &TemplateReport| t.count < 5 && excerpt.binary_search_by_key(&t.first_line, |l| l.line).is_ok();
+        let visible = |line: &u64| excerpt.binary_search_by_key(line, |l| l.line).is_ok();
+        let shown = |t: &TemplateReport| {
+            let all = t.count <= t.lines.len() as u64;
+            // Test runners print failures twice. Once is enough for the details.
+            all && if t.level >= Level::Warn { t.lines.iter().all(visible) } else { t.lines.iter().any(visible) }
+        };
         let all: Vec<usize> = (0..r.templates.len()).filter(|&i| !shown(&r.templates[i])).collect();
         let important = all
             .iter()
@@ -140,9 +145,14 @@ impl Renderer<'_> {
         (all, important)
     }
 
-    fn useful(&self, i: usize, detail: Detail) -> Detail {
+    fn useful(&self, i: usize, detail: Detail, excerpt: &[&ExcerptLine]) -> Detail {
         let text = self.options.format != Format::Json;
-        if text && fits_one_line(&self.report.templates[i]) {
+        let t = &self.report.templates[i];
+        // The excerpt has an example with its surroundings. The count is enough.
+        let repeats = excerpt.binary_search_by_key(&t.first_line, |l| l.line).is_ok();
+        // A crash or a likely cause belongs with the errors, not on the list below them.
+        let key = t.level == Level::Fatal || t.before_onset.is_some();
+        if repeats || text && fits_one_line(t) && !key {
             Detail::Line
         } else {
             detail
@@ -221,12 +231,13 @@ impl Renderer<'_> {
         }
         s.push('\n');
         if let Some((a, b)) = r.time_range {
-            let _ = writeln!(
-                s,
-                "Time: {} to {} (UTC if the log had offsets)",
-                time::format(a, true),
-                time::format(b, !same_day(a, b))
-            );
+            let zone = match r.zone {
+                Zone::Utc => "UTC",
+                Zone::AsWritten => "as written in the log, which names no time zone",
+                Zone::Mixed => "UTC where the log names an offset, otherwise as written",
+            };
+            let (a, b) = (time::format(a, true), time::format(b, !same_day(a, b)));
+            let _ = writeln!(s, "Time: {a} to {b} ({zone})");
         }
         if let Some(at) = r.onset {
             let _ = writeln!(s, "Errors began or jumped around {}.", time::format(at, true));
@@ -235,7 +246,7 @@ impl Renderer<'_> {
             s.push_str(if r.events == 0 {
                 "No log events found.\n"
             } else if r.is_diff {
-                "No new or surging templates.\n"
+                "No new or surging templates, and no values that moved.\n"
             } else {
                 "No events at or above the requested level.\n"
             });
@@ -267,6 +278,7 @@ impl Renderer<'_> {
             Some(Change::Surge(r)) => {
                 let _ = write!(s, " SURGE {r:.1}x (baseline {})", t.baseline_count);
             }
+            Some(Change::Values(_)) => s.push_str(" CHANGED VALUES"),
             Some(Change::Gone) => {
                 let _ = write!(s, " GONE (baseline {})", t.baseline_count);
             }
@@ -291,8 +303,11 @@ impl Renderer<'_> {
                 self.facts(t),
                 code(&one_line(if once { &t.sample } else { &t.template }, 240), md)
             );
+            if let Some(c) = changes(t) {
+                let _ = write!(s, " | {}", code(&c, md));
+            }
             // Where to look is worth its tokens for problems and rare events.
-            let rare = t.count <= 20 || t.before_onset;
+            let rare = t.count <= 20 || t.before_onset.is_some();
             let limit = if t.level >= Level::Warn || rare { 3 } else { 1 };
             let v: Vec<_> = t.values.iter().filter(|f| f.interest > 1).take(limit).map(|f| values(f, 40)).collect();
             if !v.is_empty() {
@@ -318,8 +333,8 @@ impl Renderer<'_> {
                 let _ = write!(s, " to {}", time::format(b, !same_day(a, b)));
             }
         }
-        if t.before_onset {
-            s.push_str(" | just before errors began");
+        if let Some(gap) = t.before_onset {
+            let _ = write!(s, " | {}", before_errors(gap));
         }
         if let Some((at, n)) = t.peak {
             let _ = write!(s, " | peak {n} in {} from {}", duration(self.report.bucket_ms), time::format(at, false));
@@ -327,6 +342,9 @@ impl Renderer<'_> {
         s.push('\n');
         let full = detail == Detail::Full;
         if t.count + t.baseline_count > 1 {
+            if let Some(c) = changes(t) {
+                let _ = writeln!(s, "Changed: {}", code(&c, md));
+            }
             let _ = writeln!(s, "Template: {}", code(&one_line(&t.template, if full { 1000 } else { 400 }), md));
             let v: Vec<_> = t
                 .values
@@ -371,6 +389,7 @@ impl Renderer<'_> {
             let (name, ratio) = match c {
                 Change::New => ("new", None),
                 Change::Surge(r) => ("surge", Some((r * 10.0).round() / 10.0)),
+                Change::Values(_) => ("values", None),
                 Change::Gone => ("gone", None),
                 Change::Unchanged => ("unchanged", None),
             };
@@ -380,14 +399,17 @@ impl Renderer<'_> {
             }
         }
         let full = detail == Detail::Full;
+        if let Some(c) = changes(t) {
+            m.insert("changed".into(), json!(c));
+        }
         m.insert("template".into(), json!(clip(&t.template, if full { 1000 } else { 300 })));
         if detail > Detail::Line {
             if let Some(f) = &t.file {
                 m.insert("file".into(), json!(f));
             }
             m.insert("first_line".into(), json!(t.first_line));
-            if t.before_onset {
-                m.insert("just_before_errors".into(), json!(true));
+            if let Some(gap) = t.before_onset {
+                m.insert("note".into(), json!(before_errors(gap)));
             }
             if let (Some(a), Some(b)) = (t.first_seen, t.last_seen) {
                 m.insert("first_seen".into(), json!(time::format(a, true)));
@@ -434,6 +456,12 @@ impl Renderer<'_> {
         m.insert("levels".into(), Value::Object(levels));
         if let Some((a, b)) = r.time_range {
             m.insert("time_range".into(), json!([time::format(a, true), time::format(b, true)]));
+            let zone = match r.zone {
+                Zone::Utc => "UTC",
+                Zone::AsWritten => "as written",
+                Zone::Mixed => "UTC if stated, else as written",
+            };
+            m.insert("time_zone".into(), json!(zone));
         }
         if let Some(at) = r.onset {
             m.insert("errors_began".into(), json!(time::format(at, true)));
@@ -528,10 +556,48 @@ fn place(t: &TemplateReport, md: bool) -> String {
     if let Some(at) = t.first_seen {
         let _ = write!(s, " | {}", time::format(at, true));
     }
-    if t.before_onset {
-        s.push_str(" | just before errors began");
+    if let Some(gap) = t.before_onset {
+        let _ = write!(s, " | {}", before_errors(gap));
     }
     s
+}
+
+fn before_errors(gap: i64) -> String {
+    if gap < 60_000 {
+        "just before errors began".into()
+    } else {
+        format!("{} before errors began", duration(gap / 1000 * 1000))
+    }
+}
+
+/// What a diff found out about the values of a template.
+fn changes(t: &TemplateReport) -> Option<String> {
+    let mut all: Vec<String> = t.shifts.iter().map(shift).collect();
+    if !t.arrivals.is_empty() {
+        all.push(format!("not in the baseline: {}", t.arrivals.join(", ")));
+    }
+    (!all.is_empty()).then(|| clip(&all.join("; ").replace(['\n', '\t'], " "), 500))
+}
+
+/// `ms avg 52.1 -> 1010 (19.4x) for path=/reco`
+fn shift(s: &Shift) -> String {
+    let name = if s.name.is_empty() { String::new() } else { format!("{} ", s.name) };
+    let factor = match s.incident / s.baseline.max(1e-9) {
+        r if r >= 1000.0 => String::new(),
+        r if r >= 1.0 => format!(" ({}x)", tenth(r)),
+        r => format!(" (1/{} of it)", tenth(1.0 / r.max(1e-9))),
+    };
+    let (a, b) = (show_number(s.baseline), show_number(s.incident));
+    let only = if s.only.is_empty() { String::new() } else { format!(" for {}", s.only) };
+    format!("{name}avg {a}{u} -> {b}{u}{factor}{only}", u = s.unit)
+}
+
+fn tenth(v: f64) -> String {
+    if v >= 10.0 {
+        format!("{v:.0}")
+    } else {
+        format!("{v:.1}")
+    }
 }
 
 /// One statement about a varying value.
@@ -543,12 +609,34 @@ fn values(f: &FieldReport, width: usize) -> String {
         let how = if here >= 0.9995 { "all".to_string() } else { format!("{}%", percent(here).min(99.0)) };
         return format!("{how} from {name}{} ({}% of all events)", show(&top.text), percent(overall));
     }
-    if let Some((min, max)) = f.range.filter(|_| f.trend.is_some() || !f.complete) {
+    let with_unit = |v: &str| {
+        // A field such as `28ms` brings its unit along.
+        let unit = if v.ends_with(|c: char| c.is_ascii_digit()) { &f.unit[..] } else { "" };
+        format!("{}{unit}", show(v))
+    };
+    if f.recurring > 0 {
+        let top = &f.values[..f.recurring];
+        let total = f.more + f.values.iter().map(|v| v.count).sum::<u64>();
+        let back: Vec<String> = top.iter().map(|v| format!("{} x{}", with_unit(&v.text), v.count)).collect();
+        let rest = total - top.iter().map(|v| v.count).sum::<u64>();
+        return format!("{name}keeps coming back: {} (x{rest} are spread over other values)", back.join(", "));
+    }
+    if let Some((min, max)) = f.range.filter(|_| f.driver.is_some() || f.trend.is_some() || !f.complete) {
         let (min, max) = (show_number(min), show_number(max));
         let mut s = if min == max { format!("{name}{min}{}", f.unit) } else { format!("{name}{min}..{max}{}", f.unit) };
         if let Some((a, b)) = f.trend {
             let word = if b > a { "rising" } else { "falling" };
             let _ = write!(s, " {word} from avg {} to {}", show_number(a), show_number(b));
+        }
+        if let Some((what, here, rest)) = &f.driver {
+            let _ = write!(
+                s,
+                ", avg {}{u} for {} and {}{u} otherwise",
+                show_number(*here),
+                show(what),
+                show_number(*rest),
+                u = f.unit
+            );
         }
         return s;
     }
@@ -559,7 +647,7 @@ fn values(f: &FieldReport, width: usize) -> String {
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                let mut s = format!("{}{} x{}", show(&v.text), f.unit, v.count);
+                let mut s = format!("{} x{}", with_unit(&v.text), v.count);
                 // When a rare event looked different, say where.
                 if rare && i > 0 {
                     let _ = write!(s, " (line {}", v.first_line);
@@ -572,14 +660,16 @@ fn values(f: &FieldReport, width: usize) -> String {
             })
             .collect();
         if let [only] = &f.values[..] {
-            return format!("{name}{}{}", show(&only.text), f.unit);
+            return format!("{name}{}", with_unit(&only.text));
         }
         return format!("{name}{}", all.join(", "));
     }
-    let top: Vec<String> = f.values.iter().take(3).map(|v| format!("{}{}", show(&v.text), f.unit)).collect();
+    let top: Vec<String> = f.values.iter().take(3).map(|v| with_unit(&v.text)).collect();
     let listed: u64 = f.values.iter().take(3).map(|v| v.count).sum();
     let rest = f.more + f.values.iter().map(|v| v.count).sum::<u64>() - listed;
-    format!("{name}mostly {} (other values x{rest})", top.join(", "))
+    let total = (listed + rest).max(1);
+    let how = if f.values.first().is_some_and(|v| v.count * 10 >= total * 3) { "mostly" } else { "for example" };
+    format!("{name}{how} {} (other values x{rest})", top.join(", "))
 }
 
 /// Excerpt lines in order. A mark with the line number starts every part.

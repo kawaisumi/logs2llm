@@ -7,6 +7,8 @@ use memchr::memmem;
 #[derive(Clone, Copy, Debug)]
 pub struct Header<'a> {
     pub ts: Option<i64>,
+    /// The time states its offset from UTC.
+    pub zoned: bool,
     pub level: Level,
     /// Start of the message within the line.
     pub msg: usize,
@@ -109,6 +111,7 @@ fn native_level(rest: &[u8]) -> Option<(Level, usize)> {
 pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     let mut host = None;
     let mut ts = None;
+    let mut zoned = false;
     let mut level = None;
     let mut msg = 0;
     let mut pos = 0;
@@ -134,7 +137,7 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     }
     if matches!(line.first(), Some(b'#' | b':' | b'n')) {
         if let Some((_, l)) = MARKERS.iter().find(|(m, _)| line.starts_with(m.as_bytes())) {
-            return Header { ts: None, level: *l, msg: 0, access: None, host: None };
+            return Header { ts: None, zoned: false, level: *l, msg: 0, access: None, host: None };
         }
     }
     for _ in 0..4 {
@@ -153,6 +156,7 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
         if ts.is_none() {
             if let Some((t, n)) = time::parse(rest, year) {
                 ts = Some(t);
+                zoned = time::zoned(rest, n);
                 if rest[0].is_ascii_uppercase() && rest[1].is_ascii_digit() {
                     level = level.or(match rest[0] {
                         b'I' => Some(Level::Info),
@@ -197,11 +201,14 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
             }
             let n = word_len(rest);
             let bracketed = pos > 0 && matches!(line[pos - 1], b'[' | b'(' | b'=' | b'"');
-            let after_ok = !matches!(rest.get(n), Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'('| b'-' | b'='));
+            // Celery: "INFO/MainProcess]"
+            let worker = celery_worker(&rest[n..]);
+            let after_ok = worker > 0
+                || !matches!(rest.get(n), Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'('| b'-' | b'='));
             if (3..=13).contains(&n) && after_ok && (bracketed || rest[..n].iter().all(u8::is_ascii_uppercase)) {
                 if let Some(l) = Level::from_word(&rest[..n]) {
                     level = Some(l);
-                    pos += n;
+                    pos += n + worker;
                     pos += closers(&line[pos..]);
                     msg = pos;
                     continue;
@@ -214,7 +221,10 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     if level.is_none() {
         if let Some((method, path, status, stamp)) = access_log(line) {
             if ts.is_none() {
-                ts = time::parse(stamp, year).map(|t| t.0);
+                if let Some((t, n)) = time::parse(stamp, year) {
+                    ts = Some(t);
+                    zoned = time::zoned(stamp, n);
+                }
             }
             level = Some(match status[0] {
                 b'5' => Level::Error,
@@ -227,7 +237,74 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     while matches!(line.get(msg), Some(b' ' | b'\t')) {
         msg += 1;
     }
-    Header { ts, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
+    let level = level.or_else(|| tool_level(&line[msg..]));
+    Header { ts, zoned, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
+}
+
+/// Length of `/MainProcess` in front of a closing bracket.
+fn celery_worker(s: &[u8]) -> usize {
+    if s.first() != Some(&b'/') {
+        return 0;
+    }
+    let n = 1 + s[1..].iter().take(64).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')).count();
+    if n > 1 && s.get(n) == Some(&b']') {
+        n
+    } else {
+        0
+    }
+}
+
+/// `12:5  error  'x' is not defined  no-undef`, as ESLint prints below the
+/// name of a file. Returns the level and the length of `12:5`.
+pub fn lint_finding(s: &[u8]) -> Option<(Level, usize)> {
+    let digits = |s: &[u8]| s.iter().take(8).take_while(|b| b.is_ascii_digit()).count();
+    let a = digits(s);
+    let b = digits(s.get(a + 1..)?);
+    let end = a + 1 + b;
+    let rest = &s[end..];
+    if a == 0 || b == 0 || s[a] != b':' || !rest.starts_with(b" ") {
+        return None;
+    }
+    let rest = rest.trim_ascii_start();
+    let level = match () {
+        _ if rest.starts_with(b"error ") => Level::Error,
+        _ if rest.starts_with(b"warning ") => Level::Warn,
+        _ => return None,
+    };
+    Some((level, end))
+}
+
+/// Levels in the notations of compilers and build tools.
+fn tool_level(s: &[u8]) -> Option<Level> {
+    let s = &s[..s.len().min(400)];
+    if s.starts_with(b"make") {
+        // "make[1]: *** [Makefile:5: m3.o] Error 1"
+        let rest = &s[4..];
+        let depth = if rest.first() == Some(&b'[') { memchr::memchr(b']', rest)? + 1 } else { 0 };
+        let rest = rest[depth..].strip_prefix(b": ")?;
+        let failed = rest.starts_with(b"*** ") || rest.ends_with(b"not remade because of errors.");
+        return failed.then_some(Level::Error);
+    }
+    if let Some((level, _)) = lint_finding(s) {
+        return Some(level);
+    }
+    // "a.ts(2,7): error TS2322: x", "A.cs(3,5): warning CS0168: x"
+    for (word, level) in [(&b": error "[..], Level::Error), (b": warning ", Level::Warn)] {
+        if let Some(p) = memmem::find(s, word) {
+            let code = &s[p + word.len()..];
+            let letters = word_len(&code[..code.len().min(12)]);
+            let digits = code[letters..].iter().take(8).take_while(|b| b.is_ascii_digit()).count();
+            if letters > 0 && digits > 0 && code.get(letters + digits) == Some(&b':') {
+                return Some(level);
+            }
+        }
+    }
+    // "./main.go:12:3: undefined: x"
+    let p = memmem::find(s, b".go:").filter(|p| !s[..*p].contains(&b' '))?;
+    let rest = &s[p + 4..];
+    let a = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    let b = rest.get(a + 1..)?.iter().take_while(|b| b.is_ascii_digit()).count();
+    (a > 0 && b > 0 && rest[a] == b':' && rest[a + 1 + b..].starts_with(b": ")).then_some(Level::Error)
 }
 
 /// Length of ` host ` when a program name such as `sshd[812]:` follows it.
@@ -285,6 +362,63 @@ pub fn access_fields<'a>(line: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) 
                     found += 1;
                 }
             }
+        }
+    }
+}
+
+/// Names of values that differ in every event and are never worth a look.
+pub fn tracks_one_event(key: &[u8]) -> bool {
+    matches!(
+        key,
+        b"pid" | b"v" | b"request_id" | b"requestId" | b"reqId" | b"trace_id" | b"traceId" | b"span_id" | b"spanId"
+    )
+}
+
+/// The `key=` a word begins with, as in `(user=bob`.
+pub fn pair_key(word: &[u8]) -> Option<&[u8]> {
+    let eq = memchr::memchr(b'=', word)?;
+    let key = &word[..eq];
+    let start = key.iter().take_while(|b| matches!(b, b'(' | b'[' | b'{' | b',' | b'"')).count();
+    let key = &key[start..];
+    let named = key.first().is_some_and(u8::is_ascii_alphabetic)
+        && key.len() <= 48
+        && key.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+    named.then_some(key)
+}
+
+/// Passes the `key=value` pairs of a message to `f`, without the quotes.
+pub fn pairs<'a>(s: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
+    let mut from = 0;
+    while let Some(p) = memchr::memchr(b'=', &s[from..]) {
+        let eq = from + p;
+        // Names are short, so the way back is bounded.
+        let low = from.max(eq.saturating_sub(50));
+        let start =
+            s[low..eq].iter().rposition(|b| matches!(b, b' ' | b'\t' | b',' | b';')).map_or(low, |p| low + p + 1);
+        from = eq + 1;
+        let Some(key) = pair_key(&s[start..from]) else { continue };
+        let rest = &s[from..];
+        let value = if let Some(quoted) = rest.strip_prefix(b"\"") {
+            match quoted.iter().take(240).position(|b| matches!(b, b'"' | b'\\')) {
+                Some(n) if quoted[n] == b'"' => &quoted[..n],
+                _ => continue,
+            }
+        } else {
+            let n = rest
+                .iter()
+                .take(240)
+                .position(|b| matches!(b, b' ' | b'\t' | b',' | b';' | b')' | b']' | b'}' | b'"'))
+                .unwrap_or(rest.len().min(240));
+            if n >= 240 {
+                // Nothing in there can start another pair.
+                from += 240;
+                continue;
+            }
+            &rest[..n]
+        };
+        from += value.len();
+        if !value.is_empty() && !tracks_one_event(key) && !matches!(key, b"msg" | b"message" | b"status") {
+            f(key, value);
         }
     }
 }

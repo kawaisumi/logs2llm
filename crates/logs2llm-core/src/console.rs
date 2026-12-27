@@ -16,6 +16,8 @@ const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_LINES: usize = 200_000;
 /// Lines examined to decide what kind of input this is.
 const PROBE: usize = 2000;
+/// A line that occurs this often without being a problem explains no failure.
+const ROUTINE: u32 = 20;
 /// Lines handed to the renderer.
 const MAX_EXCERPT: usize = 4000;
 const MAX_LINE: usize = 400;
@@ -95,7 +97,7 @@ impl Keeper {
         }
         let key = if redact { self.hidden() } else { vec![false; n] };
         let show = |i: usize, line: &[u8], max: usize| -> String {
-            let clean: Cow<[u8]> = if key[i] {
+            let clean: Cow<[u8]> = if key[i] || redact && i > 0 && self.depends(i) {
                 Cow::Borrowed(redact::REDACTED)
             } else if redact {
                 redact::redact_line(line)
@@ -140,6 +142,18 @@ impl Keeper {
         Kept { original, excerpt }
     }
 
+    /// Whether line `i` holds a secret that only the line before gives away:
+    /// `- name: DB_PASSWORD` and then `value: x`.
+    fn depends(&self, i: usize) -> bool {
+        let bare = |i: usize| collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
+        let (before, line) = (bare(i - 1), bare(i));
+        if before.len() + line.len() > 2000 {
+            return false;
+        }
+        let both = redact::redact(&[before, b"\n", line].concat()).into_owned();
+        both != [&redact::redact(before)[..], b"\n", &redact::redact(line)].concat()
+    }
+
     /// Marks lines that hold a secret which only their neighbors reveal: private
     /// keys and indented YAML blocks.
     fn hidden(&self) -> Vec<bool> {
@@ -172,16 +186,11 @@ impl Keeper {
                 }
             }
             // "password: |" with the value below.
-            let t = l.trim_ascii_end();
-            let t = t.strip_suffix(b"-").or(t.strip_suffix(b"+")).unwrap_or(t);
-            if let Some(name) = t.strip_suffix(b"|").or(t.strip_suffix(b">")) {
-                let name = name.trim_ascii_end();
-                if name.strip_suffix(b":").is_some_and(redact::is_secret_key) {
-                    let own = indent(l);
-                    while i + 1 < n && (indent(bare(i + 1)) > own || bare(i + 1).is_empty()) {
-                        i += 1;
-                        out[i] = true;
-                    }
+            if redact::opens_below(l) {
+                let own = indent(l);
+                while i + 1 < n && (indent(bare(i + 1)) > own || bare(i + 1).is_empty()) {
+                    i += 1;
+                    out[i] = true;
                 }
             }
             i += 1;
@@ -197,6 +206,11 @@ impl Keeper {
         let mut distance = vec![FAR; n];
         let mut penalty = vec![0u32; n];
         let mut seen: FxHashMap<u64, u32> = FxHashMap::default();
+        // Lines that differ at most in their numbers, wherever they are.
+        let shapes: Vec<u64> =
+            (0..n).map(|i| outline(collector_stamp(self.line(i), &mut { time::NO_YEAR }).0)).collect();
+        let mut common: FxHashMap<u64, u32> = FxHashMap::default();
+        shapes.iter().for_each(|s| *common.entry(*s).or_insert(0) += 1);
         let mut masked = Masked::default();
         let mut anchors = 0;
         let mut run = (0u64, 0usize); // shape and start of a run of similar lines
@@ -227,21 +241,33 @@ impl Keeper {
                     anchors += u32::from(level >= Level::Error);
                 } else {
                     shape = line_shape(&l[h.msg..]);
+                    if common[&shapes[i]] >= ROUTINE && worded(l) {
+                        penalty[i] = FAR;
+                    }
                 }
                 if stack::is_library_frame(&String::from_utf8_lossy(l)) {
-                    penalty[i] = 15;
+                    penalty[i] = penalty[i].max(15);
                 }
             }
             if shape == 0 || shape != run.0 {
                 if run.0 != 0 && i - run.1 >= 4 {
                     // Progress output: downloads, compiled units, passed tests.
-                    penalty[run.1 + 1..i].iter_mut().for_each(|p| *p = 60);
+                    penalty[run.1 + 1..i].iter_mut().for_each(|p| *p = 60.max(*p));
                 }
                 run = (shape, i);
             }
         }
         if anchors == 0 {
             return Vec::new();
+        }
+        // A gap between lines goes with them.
+        for i in 0..n {
+            if self.line(i).trim_ascii().is_empty() {
+                let near = [i.checked_sub(1), Some(i + 1).filter(|k| *k < n)];
+                if near.into_iter().flatten().any(|k| penalty[k] == FAR) {
+                    penalty[i] = FAR;
+                }
+            }
         }
         // The last lines usually hold the summary.
         for (k, d) in distance.iter_mut().rev().take(12).enumerate() {
@@ -276,6 +302,22 @@ fn plain(line: &[u8]) -> bool {
     }
     let h = text::parse(&line[..line.len().min(2000)], &mut { time::NO_YEAR });
     h.ts.is_none() && h.access.is_none()
+}
+
+/// Has a word, unlike `}` or `});`, which only make sense with their neighbors.
+fn worded(line: &[u8]) -> bool {
+    line.windows(3).any(|w| w.iter().all(u8::is_ascii_alphabetic))
+}
+
+/// Hash of a line without its numbers.
+fn outline(line: &[u8]) -> u64 {
+    let mut out = [0u8; 200];
+    let mut n = 0;
+    for &b in line.trim_ascii().iter().filter(|b| !b.is_ascii_digit()).take(out.len()) {
+        out[n] = b;
+        n += 1;
+    }
+    hash_bytes(&out[..n])
 }
 
 /// Lines with the same shape in a row are progress output. 0 means none.

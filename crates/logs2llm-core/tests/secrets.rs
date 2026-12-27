@@ -86,6 +86,13 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
         ("field that varies", {
             (0..9).map(|i| format!("{{\"level\":\"error\",\"msg\":\"x\",\"n\":{i},\"info\":{json}}}\n")).collect()
         }),
+        ("logfmt field that goes with slow requests", {
+            let row = |i: usize| match i % 4 {
+                0 => format!("level=error msg=x detail={json} dur={}ms\n", 900 + i),
+                _ => format!("level=error msg=x detail=fine dur={}ms\n", 20 + i % 7),
+            };
+            (0..80).map(row).collect()
+        }),
         ("console output", format!("{}{line}\nerror: build failed\n{line}\n", "compiling part\n".repeat(300))),
         ("before errors began", {
             let at = |s: usize| format!("2026-05-01 10:{:02}:{:02}", s / 60, s % 60);
@@ -209,6 +216,48 @@ fn cut_off_private_keys_are_removed() {
     for log in [format!("ERROR bad {key}INFO after\n"), format!("reading\n{key}error: bad key\n")] {
         for out in reports(&log, true) {
             assert!(!out.contains("QyNTUxOQ") && !out.contains("b3Blbn"), "{out}");
+        }
+    }
+}
+
+/// A diff prints values next to the numbers that moved and lists new ones.
+#[test]
+fn values_compared_with_a_baseline_are_redacted() {
+    let log = |detail: &str, ms: usize| -> String {
+        (0..90)
+            .map(|i| match i % 3 {
+                0 => format!("level=info msg=x detail={detail} dur={}ms\n", ms + i % 9),
+                _ => format!("level=info msg=x detail=fine dur={}ms\n", 20 + i % 7),
+            })
+            .collect()
+    };
+    for (name, text, secret) in cases() {
+        let detail = serde_json::to_string(&text.replacen("@@", &secret, 1)).unwrap();
+        for before in [&detail[..], "old"] {
+            let mut a = Analyzer::new(Config::default());
+            a.feed_side(log(before, 30).as_bytes(), Side::Baseline).unwrap();
+            a.feed_side(log(&detail, 900).as_bytes(), Side::Incident).unwrap();
+            let r = a.finish();
+            let out = format!("{r:?}{}", logs2llm_core::render(&r, &RenderOptions::default()));
+            let hit = secret.split([' ', '/', ':', '@']).filter(|p| p.len() >= 4).any(|p| out.contains(p));
+            assert!(!hit, "{name}: {out}");
+        }
+    }
+}
+
+/// The name of a secret can stand on the line before it.
+#[test]
+fn secrets_on_the_next_line_are_removed() {
+    for text in [
+        "ERROR env\n  - name: DB_PASSWORD\n    value: LEAKzq\n",
+        "ERROR run deploy \\\n  --password \\\n  LEAKzq\n",
+        "ERROR cfg\n  \"secrets\": [\n    \"LEAKzq\"\n  ]\n",
+        "ERROR cfg\n  password: | # x\n    LEAKzq\n",
+    ] {
+        for log in [text.to_string(), format!("{text}ERROR other\n").repeat(3)] {
+            for out in reports(&log, true) {
+                assert!(!out.contains("LEAK"), "{text}\n{out}");
+            }
         }
     }
 }

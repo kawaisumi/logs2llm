@@ -33,7 +33,7 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
-    /// Show only what is new or surging in an incident log
+    /// Show what is new, surging or changed in an incident log
     Diff {
         baseline: PathBuf,
         incident: PathBuf,

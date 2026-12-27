@@ -11,6 +11,9 @@ pub enum Change {
     New,
     /// More frequent, by this factor, after correcting for log size.
     Surge(f64),
+    /// As frequent as before, but with other values. The factor is that of the
+    /// average that changed most, 1 when only new values appeared.
+    Values(f64),
     /// Regular in the baseline, absent from the incident.
     Gone,
     Unchanged,
@@ -52,6 +55,8 @@ pub fn score(change: Change, level: Level) -> f64 {
     match change {
         Change::New => severity + 50.0,
         Change::Surge(ratio) => severity + (10.0 * ratio.log2()).min(55.0),
+        // Something that takes 20 times as long matters like something new.
+        Change::Values(ratio) => severity + 10.0 + (10.0 * ratio.max(1.0 / ratio.max(1e-9)).log2()).min(45.0),
         Change::Gone => 5.0 + severity / 100.0,
         Change::Unchanged => 0.0,
     }

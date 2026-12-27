@@ -150,6 +150,21 @@ pub fn parse(s: &[u8], year: &mut i32) -> Option<(i64, usize)> {
     None
 }
 
+/// Whether the time at the start of `s`, `n` bytes long, says how it relates to UTC.
+pub fn zoned(s: &[u8], n: usize) -> bool {
+    let stamp = &s[..n];
+    let offset = |len: usize| {
+        n > len + 10
+            && matches!(stamp[n - len], b'+' | b'-')
+            && stamp[n - len + 1..].iter().all(|b| b.is_ascii_digit() || *b == b':')
+            && stamp[..n - len].contains(&b':')
+    };
+    matches!(stamp.last(), Some(b'Z' | b'z'))
+        || offset(5)
+        || offset(6)
+        || [&b" UTC"[..], b" GMT"].iter().any(|z| s[n..].starts_with(z))
+}
+
 /// A JSON number: Unix time in seconds, milliseconds, microseconds or nanoseconds.
 pub fn from_epoch(raw: &[u8]) -> Option<i64> {
     let v: f64 = std::str::from_utf8(raw).ok()?.parse().ok()?;
@@ -186,6 +201,21 @@ mod tests {
     fn p(s: &str) -> Option<(String, usize)> {
         let mut y = NO_YEAR;
         parse(s.as_bytes(), &mut y).map(|(t, n)| (format(t, true), n))
+    }
+
+    #[test]
+    fn zones() {
+        for (s, want) in [
+            ("2026-03-04T05:06:07Z", true),
+            ("2026-03-04T05:06:07.123+09:00 x", true),
+            ("04/Mar/2026:05:06:07 +0000] x", true),
+            ("2026-03-04 05:06:07.031 UTC [1]", true),
+            ("2026-03-04 05:06:07,123 x", false),
+            ("Mar  4 05:06:07 host", false),
+        ] {
+            let n = parse(s.as_bytes(), &mut { 2026 }).unwrap().1;
+            assert_eq!(zoned(s.as_bytes(), n), want, "{s}");
+        }
     }
 
     #[test]

@@ -17,7 +17,9 @@
 
 - Secrets without a recognizable shape, name or context, such as a random word in a sentence.
 - IP addresses, host names, user names, file paths and business data. These stay, because they are often the clue.
-- Secrets broken across several log lines, except PEM private keys and indented YAML blocks.
+- Secrets broken across several log lines, except PEM private keys, indented YAML blocks, and a value on the line after its
+  name.
+- Short values next to `pass` that look like the output of a test runner, such as `pass: 12, fail: 0`.
 - Anything when you pass `--no-redact`.
 
 ## Reporting a problem
