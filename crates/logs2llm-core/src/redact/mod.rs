@@ -550,6 +550,9 @@ fn redact_visible(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
     while i < s.len() {
         let hit = if at_word_start(s, i) { find_at(s, i, copied, &mut runs) } else { None };
         let hit = hit.map(|(start, end, label)| {
+            // The start of a cut-off key lies before everything that was already removed.
+            let start = start.max(copied);
+            let end = explained(s, start, end);
             if !lines {
                 return (start, end, label);
             }
@@ -578,6 +581,15 @@ fn redact_visible(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
     }
     out.extend_from_slice(&s[copied..]);
     Cow::Owned(out)
+}
+
+/// Cuts a removal at the first line that `explains`.
+fn explained(s: &[u8], start: usize, end: usize) -> usize {
+    if start > 0 && s[start - 1] == b'\n' && start < end && explains(&s[start..end.min(start + 300)]) {
+        return start;
+    }
+    let mut breaks = memchr::memchr_iter(b'\n', &s[start.min(end)..end]).map(|p| start + p);
+    breaks.find(|&p| explains(&s[p + 1..end.min(p + 300)])).unwrap_or(end)
 }
 
 /// Cuts a removal at the first line that is not indented below the line of its
@@ -964,7 +976,7 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
         || key.eq_ignore_ascii_case(b"IDENTIFIED")
         || is_value(key)
             // A lone letter only as a member. It is common, and the search is slow.
-            && (key.len() > 1 || start > 0 && matches!(s[start - 1], b'"' | b'\''))
+            && (key.len() > 1 || start > 0 && matches!(s[start - 1], b'"' | b'\'' | b'{' | b','))
             && (named_secret(&s[..i])
                 || sibling_names_secret(s, i)
                 || tag_names_secret(s, i)
@@ -1301,11 +1313,19 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         || separated
             && s[j..].starts_with(b"the ")
             && [&b"pass"[..], b"pwd", b"pw"].iter().any(|k| lower.starts_with(k));
+    // "'ab'cd" and "[ab]cd" are passwords, not a string and a list. A tag or an
+    // escape can end right after a string.
+    let more = |k: usize, but: &[u8]| s.get(k).is_some_and(|b| *b > b' ' && !but.contains(b));
     let end = if let Some((q, escapes)) = quote {
-        closing_quote(s, j, q, escapes)
+        let end = closing_quote(s, j, q, escapes);
+        if s.get(end) == Some(&q) && more(end + 1, b">\\") && !ends_here(s, end) {
+            unquoted_end(s, end + 1)
+        } else {
+            end
+        }
     } else if matches!(first, b'[' | b'{') {
         // The whole list or object.
-        closing_bracket(s, j)
+        unquoted_end(s, closing_bracket(s, j))
     } else if whole_header {
         // Up to the quote that encloses the header, or the end of the line.
         match before {
@@ -1323,7 +1343,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         for scheme in [&b"bearer"[..], b"basic", b"token", b"digest"] {
             if s[j..end].eq_ignore_ascii_case(scheme) {
                 let next = spaces(end);
-                end = next + s[next..].iter().take_while(|&&b| !ends_value(b)).count();
+                end = unquoted_end(s, next);
             }
         }
         end
@@ -1387,9 +1407,12 @@ fn literal(s: &[u8], j: usize) -> usize {
     }
 }
 
-/// End of a value that a program wrote as a call or a structure, over several
-/// lines or not: `Some("x")`, `[]byte("x")`, `Password { inner: "x" }`. All of it
-/// goes, as a password can look like the name of a function.
+/// End of a value that a program wrote as a call or a structure: `Some("x")`,
+/// `[]byte("x")`, `Password { inner: "x" }`. All of it goes, as a password can
+/// look like the name of a function.
+///
+/// It goes on below only the way debug output does, where every line ends with
+/// a comma or a bracket: an open bracket must not hide the stack below it.
 fn call_end(s: &[u8], j: usize) -> Option<usize> {
     let rest = &s[j..s.len().min(j + LOOK)];
     let new = if rest.starts_with(b"new ") { 4 } else { 0 };
@@ -1404,33 +1427,56 @@ fn call_end(s: &[u8], j: usize) -> Option<usize> {
     if name == 0 {
         return None;
     }
+    // Every look ahead stays in this window: a line can hold many calls.
+    let near = &s[..s.len().min(j + 4096)];
     let mut depth = 0usize;
     let mut k = j + at;
-    while k < s.len() && k < j + 4096 {
+    while k < near.len() {
         match s[k] {
             b'(' | b'{' | b'[' => depth += 1,
             b')' | b'}' | b']' => {
                 depth -= 1;
                 if depth == 0 {
-                    return Some(k + 1);
+                    // "abc(d)e" is a password and no call.
+                    return Some(unquoted_end(s, k + 1));
+                }
+            }
+            b'\n' => {
+                let open = matches!(s[..k].trim_ascii_end().last(), Some(b',' | b'(' | b'{' | b'['));
+                let closes = matches!(near[k..].trim_ascii_start().first(), Some(b')' | b'}' | b']'));
+                if !open && !closes {
+                    return Some(k);
                 }
             }
             q @ (b'"' | b'\'') => {
                 let escapes = s[j..k].iter().rev().take_while(|b| **b == b'\\').count();
-                k = closing_quote(s, k + 1, q, escapes) + escapes;
+                let end = closing_quote(&s[..k + line_at(near, k).len()], k + 1, q, escapes) + escapes;
+                if s.get(end) != Some(&q) {
+                    break;
+                }
+                k = end;
             }
             _ => {}
         }
         k += 1;
     }
-    // It does not close, as when "}" became an event of its own: the rest of the
-    // line and the lines indented below it.
-    let own = indent(s, line_start(s, j));
-    let mut end = j + line_at(s, j).len();
-    while end < s.len() && indent(s, end + 1) > own {
-        end += 1 + line_at(s, end + 1).len();
-    }
-    Some(end)
+    // It does not close.
+    let k = k.min(s.len());
+    Some(k + line_at(s, k).len())
+}
+
+/// Whether a line tells what went wrong or where. Nothing that a line above it
+/// left open may remove it.
+pub fn explains(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    let word = line.iter().take(200).take_while(|&&b| wordy(b) || b == b'$').count();
+    let names = |w: &[u8]| {
+        [&b"error"[..], b"exception", b"fatal", b"panic"]
+            .iter()
+            .any(|e| w.len() >= e.len() && w[w.len() - e.len()..].eq_ignore_ascii_case(e))
+    };
+    [&b"at "[..], b"File \"", b"Caused by", b"... "].iter().any(|p| line.starts_with(p))
+        || line.get(word) == Some(&b':') && names(&line[..word])
 }
 
 enum Below {
@@ -1463,7 +1509,7 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
         !line.starts_with(b"\"") && (memchr::memmem::find(line, b": ").is_some() || line.ends_with(b":"))
     };
     // "Invalid token:" above a stack trace
-    if mapping(line) || line.starts_with(b"at ") || [&b"File \""[..], b"--> "].iter().any(|p| line.starts_with(p)) {
+    if mapping(line) || explains(line) || line.starts_with(b"--> ") {
         return Below::Nothing;
     }
     // Below a sentence, several words are a reason and a list is a list of names.
@@ -1630,28 +1676,56 @@ fn tag_names_secret(s: &[u8], i: usize) -> bool {
     member_names_secret(&s[i - open..i + close])
 }
 
-/// Unquoted values may hold most punctuation. A comma or semicolon ends one
-/// only when another `key=value` pair follows, or a space.
+/// End of a value without quotes. Passwords hold any punctuation, so a character
+/// that can end a value does so only when what follows fits, see `ends_here`.
 fn unquoted_end(s: &[u8], from: usize) -> usize {
-    let mut j = from;
-    while let Some(&b) = s.get(j) {
-        if b <= b' '
-            || matches!(b, b'"' | b'\'' | b'&' | b'}' | b'`')
-            || s[j..].starts_with(b"%26")
-            || s[j..].starts_with(b"%22")
-        {
-            break;
-        }
-        if matches!(b, b',' | b';') {
-            let next = &s[j + 1..];
-            let name = next.iter().take(64).take_while(|&&b| wordy(b) || b == b' ').count();
-            if next.first().is_none_or(|&b| b <= b' ') || name > 0 && matches!(next.get(name), Some(b'=' | b':')) {
-                break;
+    from + (from..s.len()).take_while(|&j| s[j] > b' ' && !ends_here(s, j)).count()
+}
+
+/// Whether the punctuation at `j` belongs to the text around a value:
+/// `&user=`, `, `, `;b:`, `"}`, `}` before a space. In `a&b}c,d"e` nothing does.
+fn ends_here(s: &[u8], j: usize) -> bool {
+    /// Runs of brackets are short, and a long one would be walked from each.
+    const RUN: usize = 16;
+    let gone = |k: usize| s.get(k).is_none_or(|&b| b <= b' ');
+    // A name with its separator, in quotes or not.
+    let named = |k: usize| {
+        let k = k + s[k..].iter().take(4).take_while(|b| matches!(b, b'"' | b'\'' | b'\\')).count();
+        let name = s[k..].iter().take(64).take_while(|&&b| wordy(b) || b == b'[' || b == b']').count();
+        let rest = &s[k + name..];
+        let rest = &rest[rest.iter().take(4).take_while(|b| matches!(b, b'"' | b'\'' | b'\\')).count()..];
+        let encoded = s[j] == b'%' && [&b"%3D"[..], b"%3d"].iter().any(|e| rest.starts_with(e));
+        name > 0 && (encoded || matches!(rest, [b'=' | b':', ..]))
+    };
+    match s[j] {
+        b',' | b';' | b'&' => gone(j + 1) || named(j + 1),
+        b'%' if s[j..].starts_with(b"%26") => gone(j + 3) || named(j + 3),
+        b'%' if s[j..].starts_with(b"%22") => {
+            gone(j + 3) || matches!(s[j + 3], b'&' | b'"' | b'\'' | b',' | b'}') || {
+                [&b"%7D"[..], b"%7d", b"%5D", b"%5d", b"%2C", b"%2c"].iter().any(|e| s[j + 3..].starts_with(e))
             }
         }
-        j += 1;
+        first @ (b'}' | b'"' | b'\'' | b'`') => {
+            let run = s[j..].iter().take(RUN).take_while(|b| b"}])\"'`\\>".contains(b)).count();
+            let k = j + run;
+            let quote = first != b'}';
+            run == RUN
+                || gone(k)
+                || match s[k] {
+                    b',' | b';' | b'&' if gone(k + 1) || named(k + 1) => true,
+                    // "a","b"
+                    b',' => {
+                        let next = &s[k + 1..];
+                        quote && next.strip_prefix(b"\\").unwrap_or(next).first() == Some(&first)
+                    }
+                    b':' => quote && (gone(k + 1) || s[k + 1] == first),
+                    b'/' => quote && s.get(k + 1) == Some(&b'>') && (gone(k + 2) || s[k + 2] == b'<'),
+                    b'<' => quote && s.get(k + 1) == Some(&b'/'),
+                    _ => false,
+                }
+        }
+        _ => false,
     }
-    j
 }
 
 /// End of the list or object that opens at `from`, or of the line if it does
@@ -1862,6 +1936,31 @@ mod tests {
             ("sent Bearer abcdef", "sent Bearer <REDACTED>"),
         ] {
             assert_eq!(r(input), want);
+        }
+    }
+
+    /// What follows a value is not part of it.
+    #[test]
+    fn neighbors_of_a_value_stay() {
+        for (s, clean) in [
+            ("GET /?token=abc&user=bob", "GET /?token=<REDACTED>&user=bob"),
+            ("GET /?token=abc&user[name]=bob", "GET /?token=<REDACTED>&user[name]=bob"),
+            ("{token: abc, user: bob}", "{token: <REDACTED>, user: bob}"),
+            ("{token:abc,user:bob}", "{token:<REDACTED>,user:bob}"),
+            ("{token=abc}, next", "{token=<REDACTED>}, next"),
+            ("{\"a\":{token:abc},\"user\":1}", "{\"a\":{token:<REDACTED>},\"user\":1}"),
+            ("a=1;token=abc;user=bob", "a=1;token=<REDACTED>;user=bob"),
+            ("[\"--token=abc\",\"bob\"]", "[\"--token=<REDACTED>\",\"bob\"]"),
+            ("'token=abc': bob", "'token=<REDACTED>': bob"),
+            ("token=abc%26user%3Dbob", "token=<REDACTED>%26user%3Dbob"),
+            ("<a token=\"abc\">bob</a>", "<a token=\"<REDACTED>\">bob</a>"),
+            ("<a token=\"abc\"/> bob", "<a token=\"<REDACTED>\"/> bob"),
+            ("f(token=\"abc\", user=1)", "f(token=\"<REDACTED>\", user=1)"),
+            ("f(token=\"abc\"); bob", "f(token=\"<REDACTED>\"); bob"),
+            ("{\"token\":[\"abc\"],\"user\":1}", "{\"token\":<REDACTED>,\"user\":1}"),
+            ("token=\"abc\" user=bob", "token=\"<REDACTED>\" user=bob"),
+        ] {
+            assert_eq!(r(s), clean);
         }
     }
 

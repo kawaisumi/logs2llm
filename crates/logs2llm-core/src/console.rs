@@ -266,7 +266,11 @@ impl Keeper {
             // "password: |" with the value below.
             if redact::opens_below(l) {
                 let own = indent(l);
-                while i + 1 < n && !self.independent(i + 1) && (indent(bare(i + 1)) > own || bare(i + 1).is_empty()) {
+                while i + 1 < n
+                    && !self.independent(i + 1)
+                    && !redact::explains(bare(i + 1))
+                    && (indent(bare(i + 1)) > own || bare(i + 1).is_empty())
+                {
                     i += 1;
                     out[i] = true;
                 }

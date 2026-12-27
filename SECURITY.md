@@ -30,6 +30,8 @@ but there is always one more way to write a secret. Treat a report like the log 
   YAML tags (`!vault |`, `!!str`), lines that all start with `+`, `-` or `#` as in a diff or a commented file, JSON over several
   lines without indentation, an XML tag broken over lines, and the `data` of a Kubernetes `Secret`.
 - Sentences that mention a secret and its value in their own words, such as `password was x`.
+- The rest of a password without quotes that contains `&`, `,` or `;` followed by what looks like the next setting, as in
+  `password=ab&cd=ef`.
 - Numbers next to `pass` that look like the output of a test runner, such as `pass: 12, fail: 0`, unless a user, login or account
   is mentioned before them.
 - Anything when you pass `--no-redact`.
