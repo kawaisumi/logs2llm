@@ -2,7 +2,7 @@
 //! chained causes, joins the event that raised it.
 
 use super::{clip_middle, json, lines, text, time, Event, MAX_TEXT};
-use crate::Level;
+use crate::{redact, Level};
 use std::borrow::Cow;
 
 /// Bytes of continuation lines kept per event: the start, plus a tail.
@@ -42,6 +42,7 @@ pub struct Grouper {
     active: bool,
     stamped: bool,
     ts: Option<i64>,
+    zoned: bool,
     level: Level,
     line: u64,
     head: Vec<u8>,
@@ -61,6 +62,8 @@ pub struct Grouper {
     year: i32,
     line_no: u64,
     ansi: Vec<u8>,
+    /// The last line that was only a file name. Linters list findings below it.
+    listed: Vec<u8>,
 }
 
 impl Grouper {
@@ -70,6 +73,7 @@ impl Grouper {
             active: false,
             stamped: false,
             ts: None,
+            zoned: false,
             level: Level::Unknown,
             line: 0,
             head: Vec::new(),
@@ -87,6 +91,7 @@ impl Grouper {
             year: time::NO_YEAR,
             line_no: 0,
             ansi: Vec::new(),
+            listed: Vec::new(),
         }
     }
 }
@@ -142,16 +147,24 @@ impl Grouper {
         };
         let mut fields: [(&[u8], &[u8]); 10] = [(b"", b""); 10];
         let mut n = 0;
-        text::access_fields(&self.access, |k, v| {
+        let mut add = |k, v| {
             if n < fields.len() {
                 fields[n] = (k, v);
                 n += 1;
             }
-        });
+        };
+        let inline = self.access.is_empty();
+        if inline {
+            text::pairs(&self.head, add);
+        } else {
+            text::access_fields(&self.access, &mut add);
+        }
         emit(Event {
             origin: self.place.map(|p| (p, &self.origin[..])),
             fields: &fields[..n],
+            inline,
             ts: self.ts,
+            zoned: self.zoned,
             level,
             head: &self.head,
             body: self.body.strip_suffix(b"\n").unwrap_or(&self.body),
@@ -179,6 +192,7 @@ impl Grouper {
     fn push_text(&mut self, line: &[u8], outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
         if line.iter().all(|&b| b <= b' ') {
             // A blank line ends plain continuations but not a trace.
+            self.listed.clear();
             self.blank = true;
             if self.trace == Trace::None {
                 self.flush(emit);
@@ -213,6 +227,8 @@ impl Grouper {
         self.active = true;
         self.stamped = h.ts.is_some();
         self.ts = h.ts.or(outer_ts);
+        // Collectors always write the offset.
+        self.zoned = if h.ts.is_some() { h.zoned } else { outer_ts.is_some() };
         self.level = h.level;
         self.line = self.line_no;
         self.body.clear();
@@ -239,7 +255,17 @@ impl Grouper {
             self.access.extend_from_slice(line);
         } else {
             let msg = &line[h.msg..];
-            self.head.extend_from_slice(if msg.is_empty() { line } else { msg });
+            let msg = if msg.is_empty() { line } else { msg };
+            if first == b' ' && !self.listed.is_empty() && text::lint_finding(msg).is_some() {
+                self.head.extend_from_slice(&self.listed);
+                self.head.push(b':');
+            } else {
+                self.listed.clear();
+                if h.ts.is_none() && file_name(line) {
+                    self.listed.extend_from_slice(line);
+                }
+            }
+            self.head.extend_from_slice(msg);
         }
         self.trace = opens_trace(&self.head);
     }
@@ -296,7 +322,12 @@ impl Grouper {
                 }
                 return Option::None;
             }
-            RustMessage => return (!blank).then_some(Rust),
+            RustMessage => {
+                // The panic message, unless it is plainly the next log line.
+                let own = (stamped || self.level != Level::Unknown)
+                    && text::parse(rest, &mut { 2000 }).level != Level::Unknown;
+                return (!blank && !own).then_some(Rust);
+            }
             Rust => {
                 if rest.starts_with(b"note: ") || rest.starts_with(b"stack backtrace:") {
                     return Some(Rust);
@@ -331,7 +362,11 @@ impl Grouper {
             }
             // An indented line that carries its own level or time is a new event.
             let own = text::parse(body, &mut { 2000 });
-            if own.ts.is_some() || own.msg > 0 || self.body_lines >= MAX_PLAIN_CONTINUATION {
+            if own.ts.is_some()
+                || own.msg > 0
+                || text::lint_finding(body).is_some()
+                || self.body_lines >= MAX_PLAIN_CONTINUATION
+            {
                 return Option::None;
             }
             return Some(None);
@@ -384,8 +419,7 @@ impl Grouper {
                 b"stack" | b"stack_trace" | b"stacktrace" | b"exc_info" | b"traceback" | b"error.stack_trace"
                 | b"error.stack" | b"stackTrace" | b"exc_text" => f.stack = Some(v),
                 b"status" | b"statusCode" | b"status_code" | b"http_status" => f.status = Some(v),
-                b"pid" | b"v" | b"request_id" | b"requestId" | b"reqId" | b"trace_id" | b"traceId" | b"span_id"
-                | b"spanId" => {}
+                _ if text::tracks_one_event(k) => {}
                 _ if n < fields.len() && v.len() <= 240 && k.len() <= MAX_KEY => {
                     fields[n] = (k, v);
                     n += 1;
@@ -393,13 +427,18 @@ impl Grouper {
                 _ => {}
             }
         });
+        if fields[..n].iter().any(|f| redact::is_value(f.0)) && redact::names_secret(line) {
+            fields[..n].iter_mut().filter(|f| redact::is_value(f.0)).for_each(|f| f.1 = redact::REDACTED);
+        }
         if !complete && f.msg.is_none() && f.level.is_none() {
             return false;
         }
         let ts = f.ts.and_then(|raw| {
             let v = json::decode(raw);
-            time::parse(&v, &mut self.year).map(|t| t.0).or_else(|| time::from_epoch(&v))
+            let written = time::parse(&v, &mut self.year).map(|(t, n)| (t, time::zoned(&v, n)));
+            written.or_else(|| time::from_epoch(&v).map(|t| (t, true)))
         });
+        let (ts, zoned) = (ts.map(|t| t.0), ts.is_some_and(|t| t.1));
         if let (Some(inner), true) = (f.log, f.stream) {
             // Docker json-file driver: the real line is inside "log".
             let inner = json::decode(inner);
@@ -505,6 +544,8 @@ impl Grouper {
         });
         emit(Event {
             ts,
+            zoned,
+            inline: false,
             level,
             head: &shorten(head, self.redact),
             body: &shorten(&body, self.redact),
@@ -516,6 +557,14 @@ impl Grouper {
         });
         true
     }
+}
+
+/// `/app/src/a.js` or `src/a.vue`, and nothing else.
+fn file_name(line: &[u8]) -> bool {
+    line.len() < 300
+        && line.contains(&b'/')
+        && line.iter().rev().take(12).any(|&b| b == b'.')
+        && !line.iter().any(|b| b.is_ascii_whitespace() || matches!(b, b':' | b'=' | b'"'))
 }
 
 /// Keeps the candidate with the lowest rank.
@@ -589,7 +638,10 @@ fn strong_frame(rest: &[u8]) -> Option<Trace> {
             let n = 1 + s[1..].iter().take_while(|b| b.is_ascii_digit()).count();
             (s.get(n) == Some(&b' ')).then_some(Trace::Generic)
         }
-        b'f' if indented && s.starts_with(b"from ") => Some(Trace::Generic),
+        // Ruby. "from m13.cpp:1:" is the include path of a C++ compiler.
+        b'f' if indented && s.starts_with(b"from ") && memchr::memmem::find(s, b":in ").is_some() => {
+            Some(Trace::Generic)
+        }
         b'F' if indented && s.starts_with(b"File \"") => Some(Trace::Python),
         _ => None,
     }
@@ -637,7 +689,7 @@ fn shorten(s: &[u8], redact: bool) -> Cow<'_, [u8]> {
     if s.len() <= MAX_TEXT {
         return Cow::Borrowed(s);
     }
-    let clean = if redact { crate::redact::redact_line(s) } else { Cow::Borrowed(s) };
+    let clean = if redact { redact::redact_line(s) } else { Cow::Borrowed(s) };
     let mut buf = Vec::new();
     Cow::Owned(clip_middle(&clean, MAX_TEXT, &mut buf).to_vec())
 }

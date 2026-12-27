@@ -48,3 +48,11 @@ Name the test in the rule. Each rule below came from a real bug.
 12. **In Markdown, log text and file names are always code** (`code`, `fenced`). Test: `hostile.rs::log_text_is_always_code`.
 13. **Nothing keyed by log content may grow without a limit**, tree nodes and JSON keys included.
     Test: `hostile.rs::distinct_traces_share_the_overflow`.
+14. **A masking change must be tested in both directions.** Hiding too little leaks, hiding too much destroys the report, and
+    each fix for one has caused the other. Add the new form to `secret_notations.txt` or `secrets.rs`, and the closest harmless
+    text to `redact::tests::useful_text_survives`. An exception needs a form that a secret cannot take.
+    Test: `redact::tests::a_test_verdict_does_not_open_a_leak`.
+15. **A steady state is not an incident, and the same messages can be one.** Compare values, not only counts.
+    Tests: `acceptance.rs::background_noise_ranks_below_what_went_wrong`, `acceptance.rs::diff_compares_values`.
+16. **An average needs a significance test.** One outlier must not count as a change (`Sums::shift`).
+    Test: `slots::tests::shifts_need_more_than_an_outlier`.

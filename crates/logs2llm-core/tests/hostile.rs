@@ -125,6 +125,15 @@ fn worst_cases_stay_fast() {
         "<password a",
         "-p ",
         "é\u{200B}",
+        "a=",
+        "a=\"",
+        "a=\"b ",
+        "1,",
+        "1, ",
+        "1.a/",
+        "a-1.",
+        "PASS: ",
+        "pass: 1, ",
     ] {
         let line = |i: u8| format!("ERROR w{} {}\n", (b'g' + i) as char, part.repeat(16_000 / part.len()));
         cases.push(("many long lines", (0..18).flat_map(|i| line(i).into_bytes()).collect()));
@@ -176,12 +185,33 @@ fn one_line_cannot_hide_the_rest() {
         assert!(r.templates.iter().any(|t| t.sample.contains("payment down")), "{marker}");
         assert!(run(log.as_bytes()).contains("payment down"), "{marker}");
     }
+    // The line after a Rust panic is its message, unless it is a log line of its own.
+    let mut a = Analyzer::new(Config { min_level: Some(logs2llm_core::Level::Warn), ..Config::default() });
+    let log = "2026-05-01 10:00:01 INFO thread 'x' panicked at a:1:\n2026-05-01 10:00:02 FATAL payment down\n";
+    a.feed(log.as_bytes()).unwrap();
+    assert_eq!(a.finish().templates[0].sample, "payment down");
     let r = {
         let mut a = Analyzer::new(Config::default());
         a.feed(&b"2026-05-01 10:00:00 INFO hi\n2026-05-01 10:00:01 #1 ERROR disk gone\n"[..]).unwrap();
         a.finish()
     };
     assert_eq!(r.levels.iter().find(|l| l.0 == logs2llm_core::Level::Error).map(|l| l.1), Some(1));
+}
+
+/// A stray byte order mark must not turn a log into nonsense.
+#[test]
+fn a_wrong_byte_order_mark_is_ignored() {
+    assert!(run(b"\xff\xfe2026-05-01 10:00:01 FATAL payment down\n").contains("payment down"));
+}
+
+/// A different word at the end of a message can be the whole story.
+#[test]
+fn merged_messages_keep_their_last_values() {
+    let mut log = "2026-05-01 10:00:00 INFO ok fine\n".repeat(20_000);
+    for (i, w) in ["a", "b", "c", "d", "e", "f", "DATABASE_CORRUPTED"].iter().enumerate() {
+        log += &format!("2026-05-01 10:01:{i:02} ERROR request failed for user u{i} with reason {w}\n");
+    }
+    assert!(run(log.as_bytes()).contains("DATABASE_CORRUPTED"));
 }
 
 /// Markdown in a log must not become an image that calls home.

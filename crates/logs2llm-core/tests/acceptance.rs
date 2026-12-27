@@ -377,7 +377,7 @@ fn outage() -> String {
 fn the_change_before_an_outage_is_shown() {
     let r = analyze(outage().as_bytes());
     let t = &r.templates[1];
-    assert!(t.before_onset && t.template.contains("config reloaded"), "{t:?}");
+    assert!(t.before_onset.is_some() && t.template.contains("config reloaded"), "{t:?}");
     assert_eq!(r.onset.unwrap().rem_euclid(3_600_000), 600_000);
     for format in [Format::Markdown, Format::Text, Format::Json] {
         let out = render(&r, 800, format);
@@ -406,6 +406,172 @@ fn few_values_are_listed_and_many_become_a_range() {
     let out = render(&r, 2000, Format::Text);
     assert!(out.contains("retry 1 x30, 2 x30, 3 x30"), "{out}");
     assert!(out.contains("waited 0..89ms"), "{out}");
+}
+
+fn stamp(s: usize) -> String {
+    format!("2026-05-01 {:02}:{:02}:{:02}", 10 + s / 3600, s / 60 % 60, s % 60)
+}
+
+/// Requests in plain text. One path takes `slow` milliseconds.
+fn requests(slow: usize) -> String {
+    let mut log = String::new();
+    for i in 0..4000 {
+        let path = ["/cart", "/reco", "/login"][i % 3];
+        let ms = if path == "/reco" { slow } else { 30 } + i % 11;
+        let _ = writeln!(log, "{} INFO [http-{}] Access - GET {path} 200 {ms}ms user={}", stamp(i), i % 9, i * 7919);
+    }
+    log
+}
+
+/// The same messages as often as before can still be the incident.
+#[test]
+fn diff_compares_values() {
+    let r = diff(&requests(40), &requests(950));
+    let s = &r.templates[0].shifts;
+    assert!(s.len() == 1 && s[0].only.contains("/reco"), "{s:?}");
+    assert!((40.0..52.0).contains(&s[0].baseline) && (940.0..970.0).contains(&s[0].incident), "{s:?}");
+    for format in [Format::Markdown, Format::Text, Format::Json] {
+        assert!(render(&r, 500, format).contains("(21x) for GET /reco"), "{}", render(&r, 500, format));
+    }
+    // JSON logs too, across units.
+    let json = |ms: &str| format!("{{\"level\":\"info\",\"msg\":\"done\",\"took\":\"{ms}\"}}\n").repeat(50);
+    let r = diff(&json("40ms"), &json("1.2s"));
+    assert!(render(&r, 500, Format::Text).contains("took avg 40ms -> 1200ms (30x)"));
+    // One slow request is not a trend, and neither is a different mix.
+    let mut one = requests(40);
+    one += &format!("{} INFO [http-1] Access - GET /cart 200 90000ms user=1\n", stamp(4000));
+    assert!(diff(&requests(40), &one).templates.is_empty());
+}
+
+#[test]
+fn diff_names_new_values() {
+    let log = |key: &str, build: &str| {
+        format!("INFO starting build {build}\n") + &format!("INFO signed with key={key} ok\n").repeat(200)
+    };
+    let out = render(&diff(&log("v6", "2026.4.1-2"), &log("v7", "2026.5.1-1")), 500, Format::Text);
+    assert!(out.contains("key=v7 x200") && out.contains("2026.5.1-1 (was 2026.4.1-2)"), "{out}");
+}
+
+/// `tenant=t-733` is a name. A range of tenant numbers says nothing.
+#[test]
+fn logfmt_fields_are_broken_down() {
+    let mut log = String::new();
+    for i in 0..6000 {
+        let (tenant, path, ms) = if i % 9 == 0 { (733, "/export", 6000) } else { (100 + i % 4, "/items", 20) };
+        let _ = writeln!(
+            log,
+            "time={}Z level=info msg=request tenant=t-{tenant} path={path} dur={}ms",
+            stamp(i).replace(' ', "T"),
+            ms + i % 13
+        );
+    }
+    let out = render(&analyze(log.as_bytes()), 600, Format::Text);
+    assert!(out.contains("t-733 x667") && out.contains("tenant=t-733") && out.contains("ms otherwise"), "{out}");
+    assert!(!out.contains("100..733"), "{out}");
+}
+
+#[test]
+fn a_recurring_job_is_named() {
+    let mut log = String::new();
+    for i in 0..9000u64 {
+        let id = if i % 400 == 200 { 7 } else { i.wrapping_mul(0x9E37_79B9_7F4A_7C15) };
+        let _ = writeln!(
+            log,
+            "{} INFO Task render[{:08x}-55aa-4d0e-a1c3-{:012x}] received",
+            stamp(i as usize),
+            id >> 32,
+            id & 0xffff_ffff
+        );
+    }
+    let out = render(&analyze(log.as_bytes()), 600, Format::Text);
+    assert!(out.contains("keeps coming back: 00000000-55aa-4d0e-a1c3-000000000007 x"), "{out}");
+}
+
+#[test]
+fn tools_have_their_own_ways_to_say_error() {
+    for (line, level) in [
+        ("v0.ts(2,48): error TS2339: Property 'name' does not exist on type 'User'.", Level::Error),
+        ("Foo.cs(12,5): error CS0103: The name 'x' does not exist [/src/a.csproj]", Level::Error),
+        ("Foo.cs(12,5): warning CS0168: The variable 'e' is never used", Level::Warn),
+        ("src/a.cpp:3:5: error: 'x' was not declared", Level::Error),
+        ("./main.go:12:3: undefined: handler", Level::Error),
+        ("make: *** [Makefile:5: m3.o] Error 1", Level::Error),
+        ("make[2]: *** No rule to make target 'x'.  Stop.", Level::Error),
+        ("make: Target 'app' not remade because of errors.", Level::Error),
+        ("  12:5  error  'x' is not defined  no-undef", Level::Error),
+        ("  12:5  warning  Unexpected console statement  no-console", Level::Warn),
+        ("[2026-12-24 09:00:00,505: ERROR/MainProcess] Task failed", Level::Error),
+        ("[2026-12-24 09:00:00,505: INFO/ForkPoolWorker-8] Task done", Level::Info),
+        ("make: Nothing to be done for 'all'.", Level::Unknown),
+        ("main.go:12: loaded fixture", Level::Unknown),
+        ("GET /error/TS1: ok", Level::Unknown),
+    ] {
+        assert_eq!(analyze(line.as_bytes()).templates[0].level, level, "{line}");
+    }
+    // ESLint prints the file name once, above its findings.
+    let lint = "/app/a.js\n  12:5  error  'x' is not defined  no-undef\n  14:5  error  Bad  no-undef\n";
+    let r = analyze_with(lint.as_bytes(), Config { min_level: Some(Level::Error), ..Config::default() });
+    assert_eq!(r.templates.iter().map(|t| t.count).sum::<u64>(), 2);
+    assert!(r.templates[0].sample.starts_with("/app/a.js:12:5"), "{:?}", r.templates[0]);
+}
+
+/// Errors that were there all day are not the incident, and a panic is.
+#[test]
+fn background_noise_ranks_below_what_went_wrong() {
+    let mut log = String::new();
+    for i in 0..7200 {
+        let _ = writeln!(log, "{} INFO tick", stamp(i));
+        if i % 15 == 0 {
+            let _ = writeln!(log, "{} ERROR statsd flush failed", stamp(i));
+        }
+        if i == 5000 {
+            let _ = writeln!(log, "{} INFO applied remote config revision 418", stamp(i));
+        }
+        if i > 5400 && i % 40 == 0 {
+            let _ = writeln!(log, "{} ERROR disk is read-only", stamp(i));
+        }
+        if i == 7000 {
+            let _ = writeln!(log, "{} PANIC: could not write", stamp(i));
+        }
+    }
+    let r = analyze(log.as_bytes());
+    let order: Vec<&str> = r.templates.iter().map(|t| &t.sample[..]).collect();
+    let at = |s: &str| order.iter().position(|o| o.contains(s)).unwrap_or(99);
+    assert!(at("could not write") == 0, "{order:?}");
+    assert!(at("read-only") < at("statsd") && at("revision 418") < at("statsd"), "{order:?}");
+    let out = render(&r, 1000, Format::Markdown);
+    assert!(out.contains("### 1. FATAL x1") && out.contains("7m20s before errors began"), "{out}");
+}
+
+#[test]
+fn lists_of_different_lengths_are_one_template() {
+    let list = |n: usize| (0..n).map(|i| (19_000 + i).to_string()).collect::<Vec<_>>().join(", ");
+    let log: String =
+        (2..22).map(|n| format!("ERROR Process holding the lock: 1. Wait queue: {}.\n", list(n))).collect();
+    assert_eq!(analyze(log.as_bytes()).templates.len(), 1);
+}
+
+/// What the excerpt shows is not printed again below it, and passed tests stay out.
+#[test]
+fn ci_failures_are_shown_once() {
+    let mut log = String::new();
+    for i in 0..300 {
+        let _ =
+            writeln!(log, "=== RUN   TestCase{i}\n    a_test.go:3: loaded fixture {i}\n--- PASS: TestCase{i} (0.00s)");
+    }
+    log += "=== RUN   TestTotal\n    a_test.go:9: got 114, want 115\n--- FAIL: TestTotal (0.00s)\nFAIL\n";
+    let out = render(&analyze(log.as_bytes()), 1000, Format::Text);
+    assert_eq!(out.matches("got 114, want 115").count(), 1, "{out}");
+    assert_eq!(out.matches("FAIL: TestTotal").count(), 1, "{out}");
+    let excerpt = &out[..out.find("\n1. ").unwrap_or(out.len())];
+    assert!(!excerpt.contains("loaded fixture") && !out.contains("REDACTED"), "{out}");
+}
+
+#[test]
+fn the_time_zone_is_stated() {
+    let text = |t: &str| render(&analyze(format!("{t} ERROR a\n").repeat(3000).as_bytes()), 400, Format::Text);
+    assert!(text("2026-05-01T19:00:00+09:00").contains("2026-05-01 10:00:00 to 10:00:00 (UTC)"));
+    assert!(text("2026-05-01 10:00:00,123").contains("(as written in the log, which names no time zone)"));
 }
 
 #[test]
@@ -443,7 +609,13 @@ fn console_output_keeps_failures_whole_and_in_order() {
 fn sections_are_numbered_in_reading_order() {
     let mut log = String::new();
     for i in 0..400 {
-        let _ = writeln!(log, "ERROR kind{} {} broke\n\tat a.b{}(c.java:1)", i % 40, "x".repeat(i % 40), i % 40);
+        let _ = writeln!(
+            log,
+            "2026-05-01 10:00:00 ERROR kind{} {} broke\n\tat a.b{}(c.java:1)",
+            i % 40,
+            "x".repeat(i % 40),
+            i % 40
+        );
     }
     let out = render(&analyze(log.as_bytes()), 1500, Format::Markdown);
     let numbers: Vec<usize> =

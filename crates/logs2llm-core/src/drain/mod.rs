@@ -29,6 +29,8 @@ pub struct Template {
     hashes: Vec<u64>,
     /// Some of the values seen where the template now has a wildcard.
     pub examples: Vec<String>,
+    /// Wildcard positions, with the token each had at first.
+    pub wild: Vec<(u32, Box<str>)>,
     /// Collects events that found no free slot.
     pub overflow: bool,
 }
@@ -171,6 +173,7 @@ impl Drain {
             tokens: (0..m.tokens.len()).map(|i| Some(String::from_utf8_lossy(m.token(i)).into())).collect(),
             hashes: m.tokens.iter().map(|t| t.hash).collect(),
             examples: Vec::new(),
+            wild: Vec::new(),
             overflow: false,
         });
         self.leaves[node as usize].push(id);
@@ -186,6 +189,7 @@ impl Drain {
                 tokens: Vec::new(),
                 hashes: Vec::new(),
                 examples: Vec::new(),
+                wild: Vec::new(),
                 overflow: true,
             });
             self.templates.len() as u32 - 1
@@ -226,6 +230,7 @@ impl Drain {
             if let Some(old) = t.tokens[i].take() {
                 t.hashes[i] = WILDCARD;
                 t.remember(old.as_bytes());
+                t.wild.push((i as u32, old));
             }
             t.remember(m.token(i));
         }

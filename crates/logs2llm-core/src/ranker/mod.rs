@@ -5,7 +5,7 @@ use crate::Level;
 
 pub fn severity(level: Level) -> f64 {
     match level {
-        Level::Fatal => 100.0,
+        Level::Fatal => 130.0,
         Level::Error => 80.0,
         Level::Warn => 40.0,
         Level::Unknown => 15.0,
@@ -13,6 +13,52 @@ pub fn severity(level: Level) -> f64 {
         Level::Debug => 2.0,
         Level::Trace => 1.0,
     }
+}
+
+/// Whether a message reports a change to the system, the usual cause of trouble.
+pub fn is_change(message: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "config",
+        "deploy",
+        "rollout",
+        "rolled",
+        "revision",
+        "release",
+        "version",
+        "migrat",
+        "rotat",
+        "feature flag",
+        "switched",
+        "enabled",
+        "disabled",
+        "upgrad",
+        "downgrad",
+        "restart",
+        "reload",
+        "scaled",
+        "replaced",
+        "changed",
+        "配置",
+        "設定",
+        "设置",
+        "部署",
+        "發布",
+        "发布",
+        "輪換",
+        "轮换",
+        "切換",
+        "切换",
+        "升級",
+        "升级",
+        "變更",
+        "变更",
+        "更新",
+        "変更",
+        "배포",
+        "변경",
+    ];
+    let lower = message.to_lowercase();
+    WORDS.iter().any(|w| lower.contains(w))
 }
 
 /// 1 for a template seen once, 0 for one that makes up the whole log.

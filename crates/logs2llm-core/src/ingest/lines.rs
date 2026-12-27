@@ -97,7 +97,12 @@ impl<R: Read> Read for Utf16<R> {
             }
             let nul = |odd: usize| self.pending.iter().skip(odd).step_by(2).filter(|b| **b == 0).count();
             let half = self.pending.len() / 2;
+            // A mark in front of what is plainly ASCII is a stray one.
+            let ascii =
+                self.pending.iter().skip(2).filter(|b| matches!(b, b' '..=b'~' | b'\n' | b'\r' | b'\t')).count();
+            let stray = half >= 4 && ascii * 10 >= (self.pending.len() - 2) * 9;
             self.state = match &self.pending[..] {
+                [0xff, 0xfe, ..] | [0xfe, 0xff, ..] if stray => State::Bytes,
                 [0xff, 0xfe, ..] => State::Little,
                 [0xfe, 0xff, ..] => State::Big,
                 _ if half >= 4 && nul(1) * 4 >= half * 3 && nul(0) * 8 <= half => State::Little,
@@ -180,6 +185,15 @@ pub fn strip_invisible(s: &[u8]) -> Cow<'_, [u8]> {
     let mut copied = 0;
     let mut i = 0;
     while i < visible.len() {
+        // Other widths of space separate words as well: "password\u{A0}= x".
+        let space = wide_space(&visible[i..]);
+        if space > 0 {
+            out.extend_from_slice(&visible[copied..i]);
+            out.push(b' ');
+            i += space;
+            copied = i;
+            continue;
+        }
         let n = match visible[i] {
             b'\n' | b'\t' | b' '..=0x7e => 0,
             0..=0x1f | 0x7f => 1,
@@ -198,8 +212,22 @@ pub fn strip_invisible(s: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Length of a Unicode space at the start of `s`, or 0.
+fn wide_space(s: &[u8]) -> usize {
+    match s {
+        [0xC2, 0xA0, ..] => 2,
+        [0xE2, 0x80, 0x80..=0x8A | 0xAF, ..] | [0xE2, 0x81, 0x9F, ..] | [0xE3, 0x80, 0x80, ..] => 3,
+        _ => 0,
+    }
+}
+
 /// Length of the invisible character at the start of `s`, or 0.
 fn invisible_char(s: &[u8]) -> usize {
+    // The one-character form of `ESC [`, with its parameters.
+    if let [0xC2, 0x9B, rest @ ..] = s {
+        let n = rest.iter().take(32).take_while(|b| (0x20..0x40).contains(*b)).count();
+        return 2 + n + usize::from(rest.get(n).is_some_and(|b| (0x40..=0x7e).contains(b)));
+    }
     let n = match s[0] {
         0xC2..=0xDF => 2,
         0xE0..=0xEF => 3,
@@ -319,6 +347,7 @@ mod tests {
         }
         assert_eq!(lines(b"\0\0\0\0\0\0\0\0\0a\n")[0].len(), 10);
         assert_eq!(lines(b"a")[0], b"a");
+        assert!(lines(b"\xff\xfe2026-05-01 FATAL payment down\n")[0].ends_with(b"FATAL payment down"));
     }
 
     #[test]

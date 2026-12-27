@@ -2,13 +2,14 @@ use crate::console::{ExcerptLine, Keeper};
 use crate::diff::{self, Change};
 use crate::drain::Drain;
 use crate::ingest::multiline::{self, Grouper};
-use crate::ingest::{clip_middle, json, lines, Event};
+use crate::ingest::{clip_middle, json, lines, text, Event};
 use crate::mask::{hash_bytes, Masked, Var};
 use crate::redact;
-use crate::slots::{self, Observation, Slot};
+use crate::slots::{self, Observation, Sketch, Slot, COLUMNS};
 use crate::timeline::{Hist, Scale, BUCKETS};
 use crate::{ranker, stack, Level};
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::io::{self, Read};
 
 const MAX_HEAD: usize = 2 * 1024;
@@ -17,10 +18,16 @@ const MAX_BODY: usize = 8 * 1024;
 const MAX_TRACKED: usize = 1000;
 /// Fields whose distribution over the whole log is known.
 const MAX_GLOBALS: usize = 24;
+/// The year 2000. Earlier times come from a clock that was not set yet.
+const EARLIEST: i64 = 946_684_800_000;
 /// The year 2100. Later times are errors or attacks.
 const LATEST: i64 = 4_102_444_800_000;
 /// Milliseconds between two events that make the time of the second doubtful.
 const MAX_JUMP: u64 = 400 * 86_400_000;
+/// Marks the slot of a whole word. Values inside a word are numbered from 0.
+const WORD: u64 = 0xff;
+/// Occurrences whose line is known.
+const MAX_LINES: usize = 10;
 /// Longest value shown in a list.
 const MAX_VALUE: usize = 120;
 
@@ -60,13 +67,15 @@ struct Sample {
 struct Stats {
     count: [u64; 2],
     line: u64,
+    lines: Vec<u64>,
     first: i64,
     last: i64,
     sample: Sample,
     side: Side,
     /// Index into the list of inputs.
     file: u32,
-    slots: Vec<Slot>,
+    /// For the baseline and the incident.
+    slots: [Vec<Slot>; 2],
     /// The message holds a secret, so its values are not tracked.
     no_values: bool,
 }
@@ -88,6 +97,9 @@ pub struct Analyzer {
     bytes: u64,
     masked: Masked,
     globals: Vec<Slot>,
+    sketch: Sketch,
+    /// Times without and with an offset from UTC.
+    zones: [u64; 2],
     files: Vec<String>,
     keeper: Keeper,
     /// Events in a row whose time is far from the ones before.
@@ -109,6 +121,8 @@ pub struct TemplateReport {
     pub file: Option<String>,
     /// Line of the first occurrence in its input.
     pub first_line: u64,
+    /// Lines of the first few occurrences.
+    pub lines: Vec<u64>,
     /// Milliseconds since the Unix epoch.
     pub first_seen: Option<i64>,
     pub last_seen: Option<i64>,
@@ -120,8 +134,33 @@ pub struct TemplateReport {
     pub fields: String,
     /// What the variable parts contained, most telling first.
     pub values: Vec<FieldReport>,
-    /// Rare, and seen right before the errors began.
-    pub before_onset: bool,
+    /// A likely cause: rare, and seen this many milliseconds before the errors began.
+    pub before_onset: Option<i64>,
+    /// For a diff: numbers that grew or fell compared with the baseline.
+    pub shifts: Vec<Shift>,
+    /// For a diff: values the baseline never had.
+    pub arrivals: Vec<String>,
+}
+
+/// An average that differs between the baseline and the incident.
+#[derive(Clone, Debug)]
+pub struct Shift {
+    pub name: String,
+    pub unit: String,
+    pub baseline: f64,
+    pub incident: f64,
+    /// The value it applies to, such as `path=/export`. Empty for all events.
+    pub only: String,
+}
+
+/// How the times in a report relate to UTC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// Every time had an offset and was converted.
+    Utc,
+    /// No time had an offset. They are shown as written.
+    AsWritten,
+    Mixed,
 }
 
 /// The values of one variable part of a template or of one JSON field.
@@ -143,6 +182,11 @@ pub struct FieldReport {
     pub concentration: Option<(f64, f64)>,
     /// Further occurrences with other values.
     pub more: u64,
+    /// How many of `values` came back far more often than all the others.
+    pub recurring: usize,
+    /// The value of another field that goes with much larger numbers, with the
+    /// average for it and for all other events.
+    pub driver: Option<(String, f64, f64)>,
     pub(crate) interest: u8,
 }
 
@@ -163,6 +207,7 @@ pub struct Report {
     /// Events per level, most severe first.
     pub levels: Vec<(Level, u64)>,
     pub time_range: Option<(i64, i64)>,
+    pub zone: Zone,
     /// Width of a timeline bucket in milliseconds.
     pub bucket_ms: i64,
     /// Start, all events and error events of each bucket.
@@ -200,6 +245,8 @@ impl Analyzer {
             bytes: 0,
             masked: Masked::default(),
             globals: Vec::new(),
+            sketch: Sketch::default(),
+            zones: [0; 2],
             files: Vec::new(),
             keeper,
             strays: 0,
@@ -236,7 +283,7 @@ impl Analyzer {
     }
 
     fn event(&mut self, mut e: Event, side: Side) {
-        e.ts = e.ts.filter(|&ts| ts < LATEST);
+        e.ts = e.ts.filter(|ts| (EARLIEST..LATEST).contains(ts));
         // One absurd time must not stretch the time line over centuries. A jump
         // counts once several events in a row agree on it.
         if let (Some(ts), Some(last)) = (e.ts, self.last_ts) {
@@ -246,6 +293,9 @@ impl Analyzer {
             } else {
                 self.strays = 0;
             }
+        }
+        if side == Side::Incident && e.ts.is_some() {
+            self.zones[e.zoned as usize] += 1;
         }
         // A crash rarely prints a time. The line before it is close enough.
         self.last_ts = e.ts.or(self.last_ts);
@@ -320,12 +370,13 @@ impl Analyzer {
             self.stats.push(Stats {
                 count: [0; 2],
                 line: e.line,
+                lines: Vec::new(),
                 first: i64::MAX,
                 last: i64::MIN,
                 sample: self.sample(&e),
                 side,
                 file: self.files.len() as u32 - 1,
-                slots: Vec::new(),
+                slots: Default::default(),
                 no_values: false,
             });
             self.hists.push([0; BUCKETS]);
@@ -337,12 +388,15 @@ impl Analyzer {
             self.stats[id].file = self.files.len() as u32 - 1;
         }
         self.stats[id].no_values |= secret;
-        if side == Side::Incident && id < MAX_TRACKED && !self.drain.templates[id].overflow {
-            self.observe_values(id, &e, head);
+        if id < MAX_TRACKED && !self.drain.templates[id].overflow {
+            self.observe_values(id, &e, head, side);
         }
         let s = &mut self.stats[id];
         s.count[side as usize] += 1;
         if side == Side::Incident {
+            if s.lines.len() < MAX_LINES {
+                s.lines.push(e.line);
+            }
             if let Some(ts) = e.ts {
                 s.first = s.first.min(ts);
                 s.last = s.last.max(ts);
@@ -359,7 +413,7 @@ impl Analyzer {
         let origin = e.origin.iter().map(|(k, v)| (k.as_bytes(), *v));
         for (hint, (k, raw)) in origin.chain(e.fields.iter().copied()).enumerate() {
             let value = json::unquote(raw);
-            if slots::number(value).is_some() {
+            if slots::measure(value).is_some() {
                 continue;
             }
             let id = hash_bytes(k);
@@ -378,52 +432,106 @@ impl Analyzer {
     }
 
     /// Records the values of the variable parts and fields of one event.
-    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8]) {
+    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8], side: Side) {
         let config = &self.config;
         let s = &mut self.stats[id];
+        let earlier = s.count[side as usize];
+        let slots = &mut s.slots[side as usize];
+        let mut row = Row::new(&mut self.sketch, (id as u64) << 1 | side as u64);
         let mut hint = 0;
+        // The same words can hold a secret this time, such as a card number.
+        let clean = OnceCell::new();
+        let clean = || *clean.get_or_init(|| !config.redact || matches!(redact::redact_line(head), Cow::Borrowed(_)));
         let origin = e.origin.iter().map(|(k, v)| (k.as_bytes(), *v));
         for (k, raw) in origin.chain(e.fields.iter().copied()) {
             let value = json::unquote(raw);
             let key = hash_bytes(k) | 1 << 63;
             let place = |name: &[u8]| e.origin.is_some_and(|o| o.0.as_bytes() == name) || PLACES.contains(&name);
-            let Some(at) = slot(&mut s.slots, key, hint, || {
-                (display(&String::from_utf8_lossy(&redact_with(config, k))), String::new(), place(k))
+            let number = slots::measure(value);
+            let unit = number.map_or("", |n| n.1);
+            let Some(at) = slot(slots, key, hint, || {
+                (display(&String::from_utf8_lossy(&redact_with(config, k))), unit.to_string(), place(k))
             }) else {
                 continue;
             };
-            let o = Observation { raw: value, number: slots::number(value), line: e.line, ts: e.ts };
-            s.slots[at].observe(&o, || field_text(config, k, raw));
+            // "985ms" and "1.2s" can be compared.
+            let number = number.and_then(|(v, unit)| Some(v * slots::convert(unit, &slots[at].unit)?));
+            let o = Observation { raw: value, number, line: e.line, ts: e.ts };
+            row.observe(slots, at, &o, || field_text(config, k, raw).filter(|_| !e.inline || clean()));
             hint = at + 1;
         }
         if s.no_values {
             return;
         }
         let masked = &self.masked;
-        let mut clean = None;
-        for v in &masked.vars {
-            // "[http-nio-8080-exec-3]" names a thread, which is noise.
-            let token = masked.token(v.token as usize);
-            if token.starts_with(b"[") && token.ends_with(b"]") {
+        let as_field = |token: &[u8]| {
+            let key = if e.inline { text::pair_key(token) } else { None };
+            key.is_some_and(|k| text::tracks_one_event(k) || e.fields.iter().any(|f| f.0 == k))
+        };
+        // Whole words that differ between the messages of this template.
+        for (token, first) in &self.drain.templates[id].wild {
+            let key = (*token as u64) << 8 | WORD;
+            let raw = masked.token(*token as usize);
+            if as_field(raw) {
                 continue;
             }
-            let key = (v.token as u64) << 8 | v.nth as u64;
-            let Some(at) = slot(&mut s.slots, key, hint, || {
-                let (name, unit) = var_name(masked, v);
-                (display(&name), display(&unit), false)
+            let known = slots::position(slots, key, hint).is_some();
+            let Some(at) = slot(slots, key, hint, || {
+                let before = token.checked_sub(1).map_or(&b""[..], |t| masked.token(t as usize));
+                let name = String::from_utf8_lossy(before);
+                let name = name.trim_matches(|c: char| !c.is_alphanumeric());
+                let plain = !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || "_-.".contains(c));
+                (if plain { display(&stack::clip(name, 40)) } else { String::new() }, String::new(), false)
             }) else {
-                continue;
+                break;
             };
-            let raw = &head[v.start as usize..v.end as usize];
-            let o = Observation { raw, number: slots::number(raw), line: e.line, ts: e.ts };
-            s.slots[at].observe(&o, || {
-                // The same words can hold a secret this time, such as a card number.
-                let clean = *clean
-                    .get_or_insert_with(|| !config.redact || matches!(redact::redact_line(head), Cow::Borrowed(_)));
-                clean.then(|| display(&stack::clip(&String::from_utf8_lossy(raw), MAX_VALUE)))
+            slots[at].borrowed = true;
+            if !known && earlier > 0 {
+                let ts = Some(s.first).filter(|t| *t != i64::MAX);
+                slots[at].seed(first.as_bytes(), display(&stack::clip(first, MAX_VALUE)), earlier, s.line, ts);
+            }
+            let o = Observation { raw, number: None, line: e.line, ts: e.ts };
+            row.observe(slots, at, &o, || {
+                clean().then(|| display(&stack::clip(&String::from_utf8_lossy(raw), MAX_VALUE)))
             });
             hint = at + 1;
         }
+        let mut end = 0;
+        for v in &masked.vars {
+            // "[http-nio-8080-exec-3]" names a thread, which is noise.
+            let token = masked.token(v.token as usize);
+            // The limit comes first: a crafted word can hold thousands of numbers.
+            if v.nth as u64 >= WORD || token.starts_with(b"[") && token.ends_with(b"]") || as_field(token) {
+                continue;
+            }
+            if (v.start as usize) < end {
+                continue;
+            }
+            // The number in "worker-12" is part of a name, not a quantity.
+            let name = part_of_name(head, v);
+            end = name.as_ref().map_or(0, |n| n.end);
+            let key = (v.token as u64) << 8 | v.nth as u64;
+            let Some(at) = slot(slots, key, hint, || match name {
+                Some(_) => (String::new(), String::new(), false),
+                None => {
+                    let (name, unit, _) = var_name(masked, v);
+                    (display(&name), display(&unit), false)
+                }
+            }) else {
+                continue;
+            };
+            if slots[at].seen == 0 && name.is_none() {
+                slots[at].borrowed = var_name(masked, v).2;
+            }
+            let number = if name.is_some() { None } else { slots::number(&head[v.start as usize..v.end as usize]) };
+            let raw = &head[name.unwrap_or(v.start as usize..v.end as usize)];
+            let o = Observation { raw, number, line: e.line, ts: e.ts };
+            row.observe(slots, at, &o, || {
+                clean().then(|| display(&stack::clip(&String::from_utf8_lossy(raw), MAX_VALUE)))
+            });
+            hint = at + 1;
+        }
+        row.finish(slots);
     }
 
     fn redact<'a>(&self, s: &'a [u8]) -> Cow<'a, [u8]> {
@@ -446,7 +554,9 @@ impl Analyzer {
                 if shown || empty || v.len() > 240 || k.len() > 96 || fields.len() > 500 {
                     return;
                 }
-                let value = field_text(&self.config, k, v).unwrap_or_else(|| "<REDACTED>".into());
+                let value = field_text(&self.config, k, v)
+                    .filter(|_| !(self.config.redact && redact::is_value(k) && redact::names_secret(raw)))
+                    .unwrap_or_else(|| "<REDACTED>".into());
                 if !fields.is_empty() {
                     fields.push(' ');
                 }
@@ -454,7 +564,7 @@ impl Analyzer {
                 fields.push('=');
                 fields.push_str(&value);
             });
-        } else {
+        } else if !e.inline {
             for (k, v) in e.fields {
                 let value = field_text(&self.config, k, v).unwrap_or_else(|| "<REDACTED>".into());
                 let sep = if fields.is_empty() { "" } else { " " };
@@ -480,33 +590,55 @@ impl Analyzer {
         self.report(true)
     }
 
-    /// Finds the moment when errors started or jumped.
-    fn onset(&self, active: usize) -> Option<i64> {
+    /// Warnings and errors that were there from the start and kept their pace.
+    fn background(&self, id: usize, active: usize) -> bool {
+        let (hist, count) = (&self.hists[id][..active.min(BUCKETS)], self.stats[id].count[1]);
+        if self.drain.templates[id].level < Level::Warn || active < 10 || count < 20 {
+            return false;
+        }
+        let sum = |h: &[u32]| h.iter().map(|&n| n as u64).sum::<u64>();
+        let third = hist.len() / 3;
+        let (first, last) = (sum(&hist[..third]), sum(&hist[hist.len() - third..]));
+        let busy = hist.iter().filter(|n| **n > 0).count();
+        first > 0
+            && last > 0
+            && first.max(last) * 2 <= first.min(last) * 5
+            && busy * 2 >= hist.len().min(count as usize)
+    }
+
+    /// Finds the moment when errors started or jumped, apart from background noise.
+    fn onset(&self, active: usize, background: &[bool]) -> Option<i64> {
         if active < 6 {
             return None;
         }
+        let errors = || {
+            let all = self.stats.iter().zip(&self.drain.templates).zip(&self.hists).zip(background);
+            all.filter(|(((_, t), _), noise)| t.level >= Level::Error && !**noise).map(|(((s, _), hist), _)| (s, hist))
+        };
         // A kind of error that is common, but only from some point on.
         let late = self.range.0 + 2 * self.scale.width;
-        let errors = self.levels[Level::Error as usize] + self.levels[Level::Fatal as usize];
-        let begin = self
-            .stats
-            .iter()
-            .zip(&self.drain.templates)
-            .filter(|(s, t)| t.level >= Level::Error && s.count[1] >= 5 && s.count[1] * 5 >= errors)
+        let total: u64 = errors().map(|(s, _)| s.count[1]).sum();
+        let begin = errors()
+            .filter(|(s, _)| s.count[1] >= 5 && s.count[1] * 5 >= total)
             .filter(|(s, _)| s.first > late && s.first <= s.last)
             .max_by_key(|(s, _)| s.count[1])
             .map(|(s, _)| s.first);
         if begin.is_some() {
             return begin;
         }
+        let mut sums = [0u64; BUCKETS];
+        errors().for_each(|(_, hist)| sums.iter_mut().zip(hist).for_each(|(a, &b)| *a += b as u64));
         let mut before = 0u64;
-        for (i, &n) in self.errors.iter().enumerate().take(active) {
-            if i >= 3 && n as u64 * i as u64 > 4 * before && n >= 10 {
+        for (i, &n) in sums.iter().enumerate().take(active) {
+            if i >= 3 && n * i as u64 > 4 * before && n >= 10 {
                 return Some(self.scale.origin + i as i64 * self.scale.width);
             }
-            before += n as u64;
+            before += n;
         }
-        None
+        // A single fatal event is a moment, too.
+        let fatal =
+            self.stats.iter().zip(&self.drain.templates).filter(|(s, t)| t.level == Level::Fatal && s.first <= s.last);
+        fatal.map(|(s, _)| s.first).min().filter(|&at| at > late)
     }
 
     fn report(self, is_diff: bool) -> Report {
@@ -516,14 +648,29 @@ impl Analyzer {
             0 => 0,
             w => (1 + (self.range.1 - self.scale.origin) / w) as usize,
         };
-        let onset = self.onset(active);
+        let background: Vec<bool> = (0..self.stats.len()).map(|i| self.background(i, active)).collect();
+        let onset = self.onset(active, &background);
         let onset_bucket = onset.and_then(|t| self.scale.bucket(t));
         let several = self.files.iter().filter(|f| !f.is_empty()).count() > 1;
         let kept = self.keeper.finish(self.config.redact, display);
         let mut templates: Vec<TemplateReport> = Vec::new();
-        for ((t, s), hist) in self.drain.templates.iter().zip(self.stats).zip(&self.hists) {
+        for (((t, s), hist), noise) in self.drain.templates.iter().zip(self.stats).zip(&self.hists).zip(background) {
             let burst = ranker::burst(hist, active);
             let change = is_diff.then(|| diff::classify(s.count[0], s.count[1], factor));
+            let varies = |token: usize| t.varies(token);
+            let (shifts, arrivals) = match change {
+                Some(Change::Unchanged | Change::Surge(_)) => compare(&s.slots, &t.text(), varies),
+                _ => Default::default(),
+            };
+            let change = change.map(|c| match c {
+                Change::Unchanged if !shifts.is_empty() || !arrivals.is_empty() => {
+                    let ratio = |s: &Shift| s.incident.max(1e-9) / s.baseline.max(1e-9);
+                    Change::Values(
+                        shifts.iter().map(ratio).max_by(|a, b| a.ln().abs().total_cmp(&b.ln().abs())).unwrap_or(1.0),
+                    )
+                }
+                c => c,
+            });
             if change == Some(Change::Unchanged) {
                 continue;
             }
@@ -535,12 +682,33 @@ impl Analyzer {
                 burst,
                 !s.sample.body.is_empty(),
             );
+            let text = t.text();
             // Something rare that happened just before the errors is a likely cause.
-            let before_onset = t.level < Level::Error
-                && s.count[1] <= (total / 1000).max(20)
-                && onset_bucket.is_some_and(|b| hist[b.saturating_sub(1)..=b].iter().any(|&n| n > 0))
-                && onset.is_some_and(|at| s.first <= at);
-            let base = base + if before_onset { 50.0 } else { 0.0 };
+            // A change to the system can take a while to do harm.
+            let just = || onset_bucket.is_some_and(|b| hist[b.saturating_sub(1)..=b].iter().any(|&n| n > 0));
+            let rare = t.level < Level::Error && s.count[1] <= (total / 1000).max(20);
+            let cause = rare && (just() || s.count[1] <= 5 && ranker::is_change(&text));
+            let before_onset = onset.filter(|&at| cause && s.first <= at).map(|at| match s.last {
+                last if last <= at => at - last,
+                _ if just() => 0,
+                _ => at - s.first,
+            });
+            let base = base + if before_onset.is_some() { 50.0 } else { 0.0 };
+            // Noise that was there all along says little once something else broke.
+            let base = base - if noise && onset.is_some() { 30.0 } else { 0.0 };
+            let mut values = field_reports(&s.slots[1], &self.globals, varies);
+            // The template already shows a value that never changed.
+            values.retain(|v| !matches!(&v.values[..], [only] if v.complete && text.contains(&only.text)));
+            let mut seen: Vec<(String, String)> = Vec::new();
+            values.retain(|v| {
+                let [only] = &v.values[..] else { return true };
+                let new = (v.name.clone(), only.text.clone());
+                let known = seen.contains(&new);
+                seen.push(new);
+                !known
+            });
+            // One job that comes back again and again.
+            let base = base + if values.iter().any(|v| v.recurring > 0) { 20.0 } else { 0.0 };
             let score = match change {
                 // The plain score only breaks ties.
                 Some(c) => diff::score(c, t.level) + base / 1000.0,
@@ -553,7 +721,7 @@ impl Analyzer {
             let seen = s.first <= s.last;
             templates.push(TemplateReport {
                 level: t.level,
-                template: display(&t.text()),
+                template: display(&text),
                 examples: t.examples.iter().map(|e| display(e)).collect(),
                 count: s.count[1],
                 baseline_count: s.count[0],
@@ -561,19 +729,22 @@ impl Analyzer {
                 score,
                 file: (several && !is_diff).then(|| crate::sanitize(&self.files[s.file as usize])),
                 first_line: s.line,
+                lines: s.lines,
                 first_seen: seen.then_some(s.first),
                 last_seen: seen.then_some(s.last),
                 peak,
                 sample: s.sample.head,
                 stack: s.sample.body,
                 fields: s.sample.fields,
-                values: field_reports(&s.slots, &self.globals, |tok| t.varies(tok)),
+                values,
                 before_onset,
+                shifts,
+                arrivals,
             });
         }
         // The likely cause comes right after the failure it may explain.
         let worst = templates.iter().filter(|t| t.level >= Level::Error).map(|t| t.score).fold(0.0, f64::max);
-        for t in templates.iter_mut().filter(|t| t.before_onset && worst > 0.0) {
+        for t in templates.iter_mut().filter(|t| t.before_onset.is_some() && worst > 0.0) {
             t.score = t.score.min(worst - 0.01);
         }
         templates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.first_line.cmp(&b.first_line)));
@@ -584,6 +755,11 @@ impl Analyzer {
             baseline_events: self.events[0],
             levels: Level::ALL.iter().map(|&l| (l, self.levels[l as usize])).filter(|x| x.1 > 0).collect(),
             time_range: (self.range.0 <= self.range.1).then_some(self.range),
+            zone: match self.zones {
+                [0, _] => Zone::Utc,
+                [_, 0] => Zone::AsWritten,
+                _ => Zone::Mixed,
+            },
             bucket_ms: self.scale.width,
             timeline: (0..active.min(BUCKETS))
                 .map(|i| (self.scale.origin + i as i64 * self.scale.width, self.all[i], self.errors[i]))
@@ -679,8 +855,195 @@ fn slot(
     })
 }
 
+/// Collects what one event has to say about each slot.
+struct Row<'a> {
+    sketch: &'a mut Sketch,
+    /// Keeps equal values of different templates apart.
+    seed: u64,
+    numbers: [Option<f64>; COLUMNS],
+    /// Slot and position of each value on a short list.
+    listed: [(u8, u8); slots::MAX_SLOTS],
+    n: usize,
+}
+
+impl<'a> Row<'a> {
+    fn new(sketch: &'a mut Sketch, seed: u64) -> Self {
+        Row { sketch, seed, numbers: [None; COLUMNS], listed: [(0, 0); slots::MAX_SLOTS], n: 0 }
+    }
+
+    #[inline]
+    fn observe(&mut self, slots: &mut [Slot], at: usize, o: &Observation, show: impl Fn() -> Option<String>) {
+        if slots[at].seen == 0 && o.number.is_some() {
+            let s = &slots[at];
+            let quantity = !(s.name.is_empty() && s.unit.is_empty()) && !names_identifier(&s.name);
+            let used = slots.iter().filter(|s| s.column.is_some()).count();
+            slots[at].column = (quantity && used < COLUMNS).then_some(used as u8);
+        }
+        let s = &mut slots[at];
+        let position = s.observe(o, &show);
+        if let Some(c) = s.column {
+            self.numbers[c as usize] = o.number;
+            return;
+        }
+        match position {
+            Some(p) if s.missed == 0 && self.n < self.listed.len() => {
+                self.listed[self.n] = (at as u8, p as u8);
+                self.n += 1;
+            }
+            None if o.number.is_none() || o.raw.len() >= 6 => {
+                let hash = hash_bytes(o.raw) ^ (s.id.rotate_left(17) ^ self.seed).wrapping_mul(0x517c_c1b7_2722_0a95);
+                if let Some(count) = self.sketch.add(hash) {
+                    s.promote(o, count, show);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Credits the numbers of this event to its other values.
+    fn finish(self, slots: &mut [Slot]) {
+        if self.numbers.iter().all(Option::is_none) {
+            return;
+        }
+        for &(at, p) in &self.listed[..self.n] {
+            let v = &mut slots[at as usize].values[p as usize];
+            for (sums, x) in v.columns.iter_mut().zip(self.numbers) {
+                if let Some(x) = x {
+                    sums.add(x);
+                }
+            }
+        }
+    }
+}
+
+/// Numbers with such a name are labels. Their size means nothing.
+fn names_identifier(name: &str) -> bool {
+    const ENDINGS: [&str; 18] = [
+        "user",
+        "order",
+        "account",
+        "customer",
+        "id",
+        "port",
+        "line",
+        "offset",
+        "partition",
+        "revision",
+        "version",
+        "number",
+        "epoch",
+        "seq",
+        "index",
+        "code",
+        "build",
+        "job",
+    ];
+    let lower = name.to_ascii_lowercase();
+    ENDINGS.iter().any(|e| lower.ends_with(e))
+}
+
+/// The word around a number that belongs to a name: `worker-12`, `#1204`, `1.4.2-rc1`.
+fn part_of_name(head: &[u8], v: &Var) -> Option<std::ops::Range<usize>> {
+    let (start, end) = (v.start as usize, v.end as usize);
+    if head[..start].ends_with(b"#") {
+        return Some(start - 1..end);
+    }
+    let wordy = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.');
+    let from = start - head[..start].iter().rev().take(64).take_while(|b| wordy(b)).count();
+    let to = end + head[end..].iter().take(64).take_while(|b| wordy(b)).count();
+    let word = &head[from..to];
+    let word = &word[..word.len() - word.iter().rev().take_while(|b| !b.is_ascii_alphanumeric()).count()];
+    let to = (from + word.len()).max(end);
+    let joined = matches!(head[..start], [.., a, b'-' | b'_'] if a.is_ascii_alphanumeric());
+    let version = word.iter().filter(|b| matches!(b, b'.' | b'-')).count() >= 2;
+    let named = joined && word.iter().any(u8::is_ascii_alphabetic);
+    (named || version && from < to).then_some(from..to)
+}
+
+/// Whether the word in front of this one varies, so that it is no name for it.
+fn nameless(s: &Slot, varies: impl Fn(usize) -> bool) -> bool {
+    s.borrowed && (s.id >> 8).checked_sub(1).is_some_and(|t| varies(t as usize))
+}
+
+/// `path=/export`, or only the value when it has no name.
+fn label(s: &Slot, text: &str, varies: impl Fn(usize) -> bool) -> String {
+    let text = stack::clip(text, 60);
+    if s.name.is_empty() || nameless(s, varies) {
+        text
+    } else {
+        // The word before in "GET /cart", the key in "path=/cart".
+        format!("{}{}{text}", s.name, if s.borrowed { ' ' } else { '=' })
+    }
+}
+
+/// Compares the values of a template in the baseline and in the incident:
+/// averages that moved, and values that are new.
+fn compare(slots: &[Vec<Slot>; 2], text: &str, varies: impl Fn(usize) -> bool + Copy) -> (Vec<Shift>, Vec<String>) {
+    const FACTOR: f64 = 2.0;
+    let [base, now] = slots;
+    let pairs = || {
+        now.iter().filter_map(|n| Some((base.iter().find(|b| b.id == n.id && b.usable())?, n))).filter(|p| p.1.usable())
+    };
+    let mut shifts = Vec::new();
+    for (b, n) in pairs() {
+        let (Some(from), Some(to), Some(bn), Some(nn)) = (b.column, n.column, &b.numbers, &n.numbers) else { continue };
+        let Some(scale) = slots::convert(&n.unit, &b.unit) else { continue };
+        let shift = |only: String, a: &slots::Sums, b_: &slots::Sums| {
+            let b_ = b_.scaled(scale);
+            let ratio = a.shift(&b_, FACTOR)?;
+            let (name, unit) = (b.name.clone(), b.unit.clone());
+            Some((ratio.ln().abs(), Shift { name, unit, baseline: a.mean(), incident: b_.mean(), only }))
+        };
+        let overall = shift(String::new(), &bn.sums, &nn.sums);
+        // The slot whose values explain the change best.
+        let mut best: Vec<(f64, Shift)> = Vec::new();
+        let mut spared = false;
+        for (bc, nc) in pairs().filter(|p| p.1.column.is_none()) {
+            let mut found: Vec<(f64, Shift)> = Vec::new();
+            let mut unmoved = false;
+            for v in &nc.values {
+                let Some(old) = bc.find(v).map(|o| &o.columns[from as usize]) else { continue };
+                let new = &v.columns[to as usize];
+                match shift(label(nc, &v.text, varies), old, new) {
+                    Some(s) => found.push(s),
+                    None => unmoved |= old.n >= 8 && new.n >= 8,
+                }
+            }
+            found.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if found.first().map_or(0.0, |f| f.0) > best.first().map_or(0.0, |f| f.0) {
+                (best, spared) = (found, unmoved);
+            }
+        }
+        best.truncate(3);
+        match overall {
+            // It hit all of them alike.
+            Some(o) if best.is_empty() || !spared && o.0 >= 0.7 * best[0].0 => shifts.push(o.1),
+            _ => shifts.extend(best.into_iter().map(|b| b.1)),
+        }
+    }
+    let mut arrivals = Vec::new();
+    // "starting build 1.4.3", where the baseline had 1.4.2.
+    let release = ranker::is_change(text) || ["build", "start"].iter().any(|w| text.contains(w));
+    for (b, n) in
+        pairs().filter(|(b, n)| release && !n.place && b.complete() && n.complete() && b.seen.max(n.seen) <= 20)
+    {
+        for v in n.values.iter().filter(|v| b.find(v).is_none()) {
+            let old = b.values.first().map_or("", |v| &v.text);
+            arrivals.push(format!("{} (was {})", label(n, &v.text, varies), stack::clip(old, 60)));
+        }
+    }
+    for (b, n) in pairs().filter(|(b, n)| !n.place && b.complete() && b.seen >= 50 && n.numbers.is_none()) {
+        for v in n.values.iter().filter(|v| v.count >= 5 && v.count * 20 >= n.seen && b.find(v).is_none()) {
+            arrivals.push(format!("{} x{}", label(n, &v.text, varies), v.count));
+        }
+    }
+    arrivals.truncate(4);
+    (shifts, arrivals)
+}
+
 /// Names a value after the words next to it: `took <NUM>ms` is ("took", "ms").
-fn var_name(m: &Masked, v: &Var) -> (String, String) {
+/// Also tells whether the name comes from the word before.
+fn var_name(m: &Masked, v: &Var) -> (String, String, bool) {
     let t = m.tokens[v.token as usize];
     let word = |s: &[u8]| {
         let s = String::from_utf8_lossy(s);
@@ -692,7 +1055,8 @@ fn var_name(m: &Masked, v: &Var) -> (String, String) {
     };
     let before = &m.text[t.start as usize..v.at as usize];
     let mut name = if before.contains(&b'<') { String::new() } else { word(before) };
-    if name.is_empty() && v.token > 0 {
+    let borrowed = name.is_empty() && v.token > 0;
+    if borrowed {
         let previous = m.token(v.token as usize - 1);
         if !previous.contains(&b'<') {
             name = word(previous);
@@ -701,24 +1065,23 @@ fn var_name(m: &Masked, v: &Var) -> (String, String) {
     let after = &m.text[(v.at + v.len) as usize..t.end as usize];
     let unit: String =
         String::from_utf8_lossy(after).chars().take_while(|c| c.is_alphabetic() || *c == '%').take(4).collect();
-    (stack::clip(&name, 40), unit)
+    (stack::clip(&name, 40), unit, borrowed)
 }
 
 /// Turns raw observations into the few statements worth reading.
-fn field_reports(slots: &[Slot], globals: &[Slot], varies: impl Fn(usize) -> bool) -> Vec<FieldReport> {
+fn field_reports(slots: &[Slot], globals: &[Slot], varies: impl Fn(usize) -> bool + Copy) -> Vec<FieldReport> {
     let mut out: Vec<FieldReport> = Vec::new();
     for s in slots.iter().filter(|s| s.usable() && s.seen > 1) {
         let field = s.id >> 63 == 1;
         // The token itself varies, so its parts have no common meaning.
-        if !field && varies((s.id >> 8) as usize) {
+        let word = !field && s.id & 0xff == WORD;
+        if !field && !word && varies((s.id >> 8) as usize) {
             continue;
         }
         let mut values: Vec<_> = s.values.iter().collect();
         values.sort_by(|a, b| b.count.cmp(&a.count).then(a.line.cmp(&b.line)));
         let distinct = values.len();
-        let lower = s.name.to_ascii_lowercase();
-        let identifier =
-            lower.ends_with("id") || lower.ends_with("pid") || lower.ends_with("port") || lower.ends_with("line");
+        let identifier = names_identifier(&s.name);
         let concentration = values.first().filter(|_| field).and_then(|top| {
             let share = s.share_of(top);
             let id = s.id;
@@ -733,20 +1096,30 @@ fn field_reports(slots: &[Slot], globals: &[Slot], varies: impl Fn(usize) -> boo
         // "1..40" without a name or unit means nothing to a reader.
         let numbers = numbers.filter(|_| !(s.name.is_empty() && s.unit.is_empty()));
         let trend = numbers.and_then(|n| n.trend());
+        // Short numbers are not counted beyond the list, so nothing is known about the others.
+        let counted = values.first().is_some_and(|v| s.numbers.is_none() || v.text.len() >= 6);
+        let recurring = if counted && s.share_of(values[0]) < 0.3 { s.recurring(&values) } else { 0 };
+        let driver = numbers.and_then(|n| driver(s, n, slots, varies));
+        let unnamed = s.name.is_empty() && s.unit.is_empty() && s.numbers.is_some();
         let interest = match () {
             _ if concentration.is_some() => 6,
+            _ if recurring > 0 || driver.is_some() => 6,
             _ if trend.is_some() => 5,
             _ if few && distinct > 1 => 4,
             _ if numbers.is_some() => 2,
+            _ if distinct == 1 && unnamed => continue,
             _ if distinct == 1 && !field => 1,
             _ if !s.complete() && values.first().is_some_and(|v| s.share_of(v) >= 0.3) => 3,
+            _ if word => 2,
             _ => continue,
         };
         let shown = if few { 8 } else { 5 };
         let listed: u64 = values.iter().take(shown).map(|v| v.count).sum();
         out.push(FieldReport {
             more: s.seen - listed.min(s.seen),
-            name: s.name.clone(),
+            recurring,
+            driver,
+            name: if nameless(s, varies) { String::new() } else { s.name.clone() },
             unit: s.unit.clone(),
             place: s.place,
             range: numbers.map(|n| (n.min, n.max)),
@@ -768,6 +1141,36 @@ fn field_reports(slots: &[Slot], globals: &[Slot], varies: impl Fn(usize) -> boo
     }
     out.sort_by_key(|f| std::cmp::Reverse(f.interest));
     out
+}
+
+/// Finds the value that comes with far larger numbers than all others.
+fn driver(
+    s: &Slot,
+    numbers: &slots::Numbers,
+    slots: &[Slot],
+    varies: impl Fn(usize) -> bool + Copy,
+) -> Option<(String, f64, f64)> {
+    let column = s.column? as usize;
+    let mut found: Vec<(f64, String, f64, f64)> = Vec::new();
+    for other in slots.iter().filter(|o| o.usable() && o.column.is_none() && o.values.len() > 1) {
+        for v in &other.values {
+            let here = &v.columns[column];
+            // What most events have in common explains nothing.
+            if here.n < 10 || here.n as u64 * 2 > numbers.sums.n as u64 {
+                continue;
+            }
+            let rest = numbers.sums.without(here);
+            if let Some(ratio) = rest.shift(here, 3.0).filter(|r| *r > 1.0) {
+                found.push((ratio, label(other, &v.text, varies), here.mean(), rest.mean()));
+            }
+        }
+    }
+    found.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let best = found.first()?;
+    // The same events may stand out in two ways, such as by customer and by path.
+    let same = found.iter().take(2).filter(|f| f.0 >= 0.95 * best.0);
+    let names: Vec<&str> = same.map(|f| &f.1[..]).collect();
+    Some((names.join(" "), best.2, best.3))
 }
 
 /// Removes characters that could drive a terminal or hide text from a reader.

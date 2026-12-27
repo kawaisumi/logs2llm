@@ -32,7 +32,7 @@ mod timeline;
 pub use budget::{HeuristicCounter, TokenCounter};
 pub use console::ExcerptLine;
 pub use diff::Change;
-pub use engine::{Analyzer, Config, FieldReport, FieldValue, Report, Side, TemplateReport};
+pub use engine::{Analyzer, Config, FieldReport, FieldValue, Report, Shift, Side, TemplateReport, Zone};
 pub use level::Level;
 pub use render::{render, render_with, Format, RenderOptions};
 

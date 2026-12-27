@@ -100,9 +100,54 @@ impl Masked {
             let start = self.text.len();
             let mut variable = false;
             i = self.token_at(s, i, start, &mut variable);
+            if variable && self.continues_list(start) {
+                continue;
+            }
             let hash = hash_bytes(&self.text[start..]);
             self.tokens.push(Token { start: start as u32, end: self.text.len() as u32, hash, variable });
         }
+    }
+
+    /// Joins `<NUM>, <NUM>, <NUM>` into `<NUM>,...`, so that lists of different
+    /// lengths look alike. The new token starts at `start`.
+    fn continues_list(&mut self, start: usize) -> bool {
+        let Some(last) = self.tokens.last().copied() else { return false };
+        let (from, end) = (last.start as usize, last.end as usize);
+        if !matches!(self.text[end - 1], b',' | b'.') || self.text[from] != b'<' || self.text[start] != b'<' {
+            return false;
+        }
+        let name = from + self.text[from..end].iter().position(|&b| b == b'>').map_or(0, |p| p + 1);
+        let len = name - from;
+        let list = matches!(&self.text[name..end], b"," | b",...");
+        let same = self.text[start..].starts_with(&self.text[from..name]);
+        if len == 0 || !list || !same || !matches!(&self.text[start + len..], b"" | b"," | b"." | b";" | b")" | b"]") {
+            return false;
+        }
+        self.text.truncate(name);
+        self.text.extend_from_slice(b",...");
+        let hash = hash_bytes(&self.text[from..]);
+        let token = self.tokens.len() as u16;
+        while self.vars.last().is_some_and(|v| v.token >= token) {
+            self.vars.pop();
+        }
+        let last = self.tokens.len() - 1;
+        self.tokens[last] = Token { end: self.text.len() as u32, hash, ..self.tokens[last] };
+        true
+    }
+
+    /// The same inside a word: `1,2,3,4` becomes `<NUM>,<NUM>,...`.
+    fn inside_list(&mut self, start: usize, name: &[u8]) -> bool {
+        let Some(t) = self.text[start..].strip_suffix(b",") else { return false };
+        let ends = |t: &[u8]| t.strip_suffix(b",").is_some_and(|t| t.ends_with(name));
+        if t.strip_suffix(b"...").is_some_and(ends) {
+            self.text.pop();
+            return true;
+        }
+        if t.strip_suffix(name).is_some_and(ends) {
+            self.text.extend_from_slice(b"...");
+            return true;
+        }
+        false
     }
 
     /// Masks one whitespace-delimited token and returns the index after it.
@@ -157,9 +202,13 @@ impl Masked {
                 continue;
             }
             if let Some((n, name)) = self.special(s, i, end, all, class) {
+                *variable = true;
+                if self.inside_list(start, name) {
+                    i += n;
+                    continue;
+                }
                 self.keep(start, i, n, name, s);
                 self.text.extend_from_slice(name);
-                *variable = true;
                 i += n;
                 continue;
             }
@@ -178,7 +227,7 @@ impl Masked {
     /// Notes the value that `name` is about to replace.
     #[inline]
     fn keep(&mut self, token_start: usize, i: usize, n: usize, name: &[u8], s: &[u8]) {
-        if matches!(name, b"<TS>" | b"<DATE>" | b"<TIME>" | b"<UUID>") {
+        if matches!(name, b"<TS>" | b"<DATE>" | b"<TIME>") {
             return;
         }
         let token = self.tokens.len() as u16;
@@ -383,6 +432,10 @@ mod tests {
             ("seen 2026-01-02T03:04:05Z.", "seen <TS>."),
             ("mail to a.b@example.com!", "mail to <EMAIL>!"),
             ("order ord7x91k2m4 shipped", "order <ID> shipped"),
+            ("queue: 1, 2, 3, 4.", "queue: <NUM>,..."),
+            ("queue: 1, 2.", "queue: <NUM>,..."),
+            ("ids [1,2] [1,2,3] [1,2,3,4,5]", "ids [<NUM>,<NUM>] [<NUM>,<NUM>,...] [<NUM>,<NUM>,...]"),
+            ("at 1, 10.0.0.1", "at <NUM>, <IP>"),
         ] {
             assert_eq!(m(input), want);
         }

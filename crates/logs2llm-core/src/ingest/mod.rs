@@ -17,6 +17,8 @@ pub(crate) const MAX_TEXT: usize = 16 * 1024;
 pub struct Event<'a> {
     /// Milliseconds since the Unix epoch.
     pub ts: Option<i64>,
+    /// The time states its offset from UTC.
+    pub zoned: bool,
     pub level: Level,
     /// The message, without its timestamp and level.
     pub head: &'a [u8],
@@ -32,6 +34,8 @@ pub struct Event<'a> {
     pub origin: Option<(&'static str, &'a [u8])>,
     /// Structured details: JSON members as written, or `key=value` pairs.
     pub fields: &'a [(&'a [u8], &'a [u8])],
+    /// The fields are part of the message, as in logfmt.
+    pub inline: bool,
 }
 
 /// Cuts the middle out of `s` when it is longer than `max`.
