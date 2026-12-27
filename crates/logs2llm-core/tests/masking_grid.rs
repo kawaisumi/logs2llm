@@ -22,6 +22,8 @@ const NAMES: &[&str] = &[
     "authToken",
     "private_key",
     "passphrase",
+    "mnemonic",
+    "seed_phrase",
     "credentials",
     "API_KEYS",
     "apiKeys",
@@ -576,9 +578,18 @@ fn time_grows_linearly() {
         "password:\n  \"@\n",
     ];
     let pem = ["BEGIN", "END"].map(|s| format!("-----{s} PRIVATE KEY----- "));
-    let units: Vec<String> = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ").chain(pem).collect();
-    let jobs: Vec<(&str, &String)> =
-        places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).step_by(step).collect();
+    // Each kind of name has rules of its own for where its value ends.
+    let kinds = ["authorization", "cookie", "seed phrase", "connection_string", "Bearer", "PWD", "pin", "sig", "pass"];
+    let ends =
+        ["K=a, ", "K: a; ", "K=a\" ", "K: a b, ", "K: \"a ", "\"K: a ", "K: | # ", "K: the ", "K: null, ", "K: [a, "];
+    let named = NAMES.iter().chain(&kinds).flat_map(|name| ends.iter().map(move |s| fill(s, name, "a")));
+    let units = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ");
+    let units: Vec<String> = units.chain(pem).collect();
+    let named: Vec<String> = named.collect();
+    let jobs: Vec<(&str, &String)> = places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).collect();
+    let more = [places[0], places[2]].into_iter().flat_map(|p| named.iter().map(move |u| (p, u)));
+    let jobs: Vec<_> = jobs.into_iter().chain(more).step_by(step).collect();
+    let n = jobs.len();
     let queue = std::sync::Mutex::new(jobs);
     let slow = std::sync::Mutex::new(Vec::new());
     let seconds = |place: &str, unit: &str, size: usize| {
@@ -609,7 +620,7 @@ fn time_grows_linearly() {
             });
         }
     });
-    fail_on(slow.into_inner().unwrap(), places.len() * units.len());
+    fail_on(slow.into_inner().unwrap(), n);
 }
 
 /// Ordinary lines, alone and next to each other, come out as they went in.
