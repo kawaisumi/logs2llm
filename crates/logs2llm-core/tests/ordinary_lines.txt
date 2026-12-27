@@ -1,0 +1,57 @@
+invalid token:
+    at parse (/app/src/parser.js:10:5)
+password authentication failed for user "postgres"
+Enter password:
+Login incorrect
+error: missing required field `password`:
+  --> src/main.rs:10:5
+the following secrets were not found:
+- web-tls
+- db-tls
+auth: ok
+"auth":"ldap"
+auth=oauth2 user=bob
+AUTH LOGIN
+AUTH PLAIN
+_auth is not set
+author=bob authority=ca
+.token_count=12
+_tokens: 512
+__init__.py line 3
+_id=42 _source=app _index=logs-1
+._path=/a/b
+values:
+  replicas: 3
+  image: web:1.2
+- name: PORT
+  value: 8080
+- name: LOG_LEVEL
+  type: string
+  value: debug
+{
+  "name": "region",
+  "value": "eu-west-1"
+}
+Usage: run \
+  --port 8080 \
+  --verbose
+a &amp; b &lt;div&gt; &quot;quoted&quot; &#39;x&#39;
+path C:\users\x64\unit \x1f \u00e9 \x22hi\x22
+GET /a?x=1&amp;y=2 200
+recovery key rotation finished
+backup keys: 3
+PASS src/login.test.js
+pass: 12, fail: 0
+password reset requested for user 42
+token refresh took 12ms
+SELECT PASSWORD FROM users
+api key count = 12
+OLDPWD=/srv/app
+the tokens were:
+- alpha
+error: secret not found:
+    at load (/app/a.js:1:2)
+"path": "a",
+"value": 12,
+retry with \
+  --region eu-west-1

@@ -56,3 +56,10 @@ Name the test in the rule. Each rule below came from a real bug.
     Tests: `acceptance.rs::background_noise_ranks_below_what_went_wrong`, `acceptance.rs::diff_compares_values`.
 16. **An average needs a significance test.** One outlier must not count as a change (`Sums::shift`).
     Test: `slots::tests::shifts_need_more_than_an_outlier`.
+17. **Test masking as a grid, not case by case.** Four attack rounds each found the neighbor of a notation that had just been
+    fixed. A new name form, quote, separator, line layout or line prefix goes into the lists of `masking_grid.rs`, where it is
+    combined with all the others, and its harmless counterpart goes into `HARMLESS` or `ordinary_lines.txt`.
+    Tests: `masking_grid.rs::every_name_in_every_style`, `every_layout_in_every_report`, `ordinary_names_keep_their_values`,
+    `ordinary_lines_stay`.
+18. **Text joined for the search of a secret may only lose what belongs to the secret.** A line with its own time or level is never
+    joined to the one before. Test: `masking_grid.rs::no_half_secret_hides_the_next_line`.

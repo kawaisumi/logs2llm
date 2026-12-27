@@ -98,11 +98,15 @@ const SECRET_PAIRS: &[(&[u8], &[u8])] = &[
     (b"passcode", b"code"),
     (b"seed", b"phrase"),
     (b"recovery", b"phrase"),
+    (b"recovery", b"key"),
+    (b"backup", b"key"),
+    (b"unlock", b"key"),
 ];
 /// Names written as one word: `dbpassword`, `accesstoken`, `apikey`.
 const SECRET_ENDINGS: &[&[u8]] = &[
     b"password",
     b"passwd",
+    b"pwd",
     b"passphrase",
     b"secret",
     b"token",
@@ -308,7 +312,16 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
     let Some(last) = words.last() else {
         return false;
     };
-    let pair = words.len() > 1 && SECRET_PAIRS.iter().any(|(a, b)| words[words.len() - 2] == *a && last == b);
+    // "myapi_key", "pgaccess_key"
+    let glued = |w: &[u8], a: &[u8]| matches!(a, b"api" | b"access" | b"private" | b"secret") && w.ends_with(a);
+    let pair = words.len() > 1 && {
+        let w = &words[words.len() - 2][..];
+        SECRET_PAIRS.iter().any(|(a, b)| last == b && (w == *a || glued(w, a)))
+    };
+    // The shell's own variable is a directory.
+    if last.ends_with(b"oldpwd") {
+        return false;
+    }
     pair || SECRET_WORDS.contains(&&last[..]) || SECRET_ENDINGS.iter().any(|e| last.ends_with(e))
 }
 
@@ -321,15 +334,26 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
 /// Keys such as `pass\\u0077ord` are recognized too, in any text. JSON encoders
 /// write non-English keys that way.
 pub fn redact(s: &[u8]) -> Cow<'_, [u8]> {
-    if let Cow::Owned(plain) = unescape(s) {
-        if let Cow::Owned(r) = redact_visible(&strip_invisible(&plain)) {
+    redact_with(s, false)
+}
+
+fn redact_with(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
+    // Text can be escaped more than once, such as JSON inside HTML.
+    let mut plain = unescape(s);
+    for _ in 0..2 {
+        let Cow::Owned(once) = &plain else { break };
+        let Cow::Owned(again) = unescape(once) else { break };
+        plain = Cow::Owned(again);
+    }
+    if let Cow::Owned(plain) = plain {
+        if let Cow::Owned(r) = redact_visible(&strip_invisible(&plain), lines) {
             return Cow::Owned(r);
         }
     }
     match strip_invisible(s) {
-        Cow::Borrowed(s) => redact_visible(s),
+        Cow::Borrowed(s) => redact_visible(s, lines),
         Cow::Owned(clean) => {
-            if let Cow::Owned(r) = redact_visible(&clean) {
+            if let Cow::Owned(r) = redact_visible(&clean, lines) {
                 return Cow::Owned(r);
             }
             Cow::Owned(clean)
@@ -337,28 +361,136 @@ pub fn redact(s: &[u8]) -> Cow<'_, [u8]> {
     }
 }
 
-/// Resolves `\\uXXXX`, except for quotes, backslashes and line breaks, which
-/// would change the structure of the text around them.
+/// A line whose content went into the mark on a line before it.
+pub const SWALLOWED: &[u8] = b"\0";
+
+/// Redacts neighboring lines together, because the name of a secret can stand
+/// on another line than its value. Returns one text for each line.
+///
+/// Only lines that plainly belong to a secret are removed whole: nobody should
+/// be able to hide the lines below by printing `password="`.
+pub fn redact_lines(lines: &[&[u8]]) -> Vec<Vec<u8>> {
+    if lines.len() > 1 {
+        if let Cow::Owned(clean) = redact_with(&lines.join(&b'\n'), true) {
+            let mut out: Vec<Vec<u8>> = clean.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
+            if out.len() == lines.len() {
+                // The indentation decides what a line belongs to.
+                for (new, old) in out.iter_mut().zip(lines).filter(|(new, _)| new.starts_with(b"<REDACTED")) {
+                    new.splice(0..0, old[..indent(old, 0)].iter().copied());
+                }
+                return out;
+            }
+        }
+    }
+    lines.iter().map(|l| redact(l).into_owned()).collect()
+}
+
+/// Whether `line` may hold the value for a name in the line before it, or the
+/// name for a value there. Saves a search for most lines.
+pub fn may_continue(before: &[u8], line: &[u8]) -> bool {
+    let before = before.trim_ascii_end();
+    let open = before.last().is_some_and(|&b| match b {
+        // Only a quote that opens, not the end of an access log line.
+        b'"' | b'\'' => memchr::memchr_iter(b, before).count() % 2 == 1,
+        _ => b":=\\|>[{(,-+".contains(&b),
+    });
+    // See `value_below`: a value without indentation is quoted or a list.
+    let below = before.ends_with(b"\\") || line.first().is_some_and(|b| b" \t\"'[{-".contains(b));
+    open && below && ends_with_name(before) || names_value(line) || names_value(before)
+}
+
+/// Whether one of the last words is the name of a secret, or cannot be read
+/// without a closer look.
+fn ends_with_name(s: &[u8]) -> bool {
+    let end = &s[s.len().saturating_sub(100)..];
+    if end[..end.len() - 1].iter().any(|b| *b >= 0x80 || matches!(b, b'\\' | b'&' | b'%')) {
+        return true;
+    }
+    // Two at a time, for names such as "api key".
+    let mut words = end.rsplit(|b| !wordy(*b)).filter(|w| !w.is_empty()).take(4);
+    let mut last = words.next().unwrap_or_default();
+    if is_secret_key(last) {
+        return true;
+    }
+    words.any(|w| {
+        let pair = [w, b" ", std::mem::replace(&mut last, w)].concat();
+        is_secret_key(w) || is_secret_key(&pair)
+    })
+}
+
+/// Whether the text may have a field that `is_value`. `ValueError` is none.
+pub fn names_value(s: &[u8]) -> bool {
+    memchr::memchr2_iter(b'v', b'V', s).any(|p| {
+        let word = &s[p..s.len().min(p + 6)];
+        is_value(&word[..word.iter().take_while(|b| b.is_ascii_alphanumeric()).count()])
+    })
+}
+
+/// Characters written as entities in HTML.
+const ENTITIES: &[(&[u8], u8)] = &[
+    (b"&quot;", b'"'),
+    (b"&apos;", b'\''),
+    (b"&amp;", b'&'),
+    (b"&lt;", b'<'),
+    (b"&gt;", b'>'),
+    (b"&equals;", b'='),
+    (b"&colon;", b':'),
+];
+
+/// Resolves `\\uXXXX`, `\\xXX`, `&quot;` and `&#34;`. A quote or backslash that was
+/// escaped with a backslash becomes `\\"`, which keeps the structure of the text
+/// around it. Line breaks stay as they are.
 fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
-    if memchr::memmem::find(s, b"\\u").is_none() {
+    let escaped = |p: usize| matches!(s.get(p + 1), Some(b'u' | b'x'));
+    let entity = |p: usize| s.get(p + 1).is_some_and(|b| *b == b'#' || b.is_ascii_lowercase());
+    if !memchr::memchr2_iter(b'\\', b'&', s).any(|p| if s[p] == b'&' { entity(p) } else { escaped(p) }) {
         return Cow::Borrowed(s);
     }
-    let unit = |at: usize| {
-        let digits = s.get(at..at + 6)?.strip_prefix(b"\\u")?;
-        digits.iter().try_fold(0, |n, d| Some(n * 16 + (*d as char).to_digit(16)?))
-    };
+    let hex = |digits: Option<&[u8]>| digits?.iter().try_fold(0u32, |n, d| Some(n * 16 + (*d as char).to_digit(16)?));
+    let unit = |at: usize| s.get(at..)?.strip_prefix(b"\\u").and_then(|r| hex(r.get(..4)));
     let mut out = Vec::with_capacity(s.len());
+    let mut changed = false;
     let mut i = 0;
     while i < s.len() {
-        let mut len = 6;
-        let mut c = unit(i);
-        if let (Some(hi @ 0xD800..=0xDBFF), Some(lo @ 0xDC00..=0xDFFF)) = (c, unit(i + 6)) {
-            c = Some(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00));
-            len = 12;
+        let mut found: Option<(char, usize)> = None;
+        if s[i] == b'\\' {
+            if let Some(byte) = s[i..].strip_prefix(b"\\x").and_then(|r| hex(r.get(..2))) {
+                if byte >= 0x80 {
+                    // One byte of a longer character.
+                    out.push(byte as u8);
+                    changed = true;
+                    i += 4;
+                    continue;
+                }
+                found = char::from_u32(byte).map(|c| (c, 4));
+            } else {
+                found = match (unit(i), unit(i + 6)) {
+                    (Some(hi @ 0xD800..=0xDBFF), Some(lo @ 0xDC00..=0xDFFF)) => {
+                        char::from_u32(0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)).map(|c| (c, 12))
+                    }
+                    (c, _) => c.and_then(char::from_u32).map(|c| (c, 6)),
+                };
+            }
+        } else if s[i] == b'&' {
+            found = ENTITIES.iter().find(|(e, _)| s[i..].starts_with(e)).map(|(e, c)| (*c as char, e.len()));
+            if let Some(rest) = s[i..].strip_prefix(b"&#") {
+                let (digits, radix, skip) = match rest.first() {
+                    Some(b'x' | b'X') => (&rest[1..], 16, 3),
+                    _ => (rest, 10, 2),
+                };
+                let n = digits.iter().take(7).take_while(|b| b.is_ascii_hexdigit()).count();
+                let code = std::str::from_utf8(&digits[..n]).ok().and_then(|d| u32::from_str_radix(d, radix).ok());
+                let end = digits.get(n) == Some(&b';');
+                found = code.filter(|_| end).and_then(char::from_u32).map(|c| (c, skip + n + 1));
+            }
         }
-        match c.and_then(char::from_u32).filter(|c| !matches!(c, '"' | '\'' | '\\' | '\n' | '\r')) {
-            Some(c) => {
+        match found.filter(|(c, _)| !matches!(c, '\n' | '\r')) {
+            Some((c, len)) => {
+                if s[i] == b'\\' && matches!(c, '"' | '\'' | '\\') {
+                    out.push(b'\\');
+                }
                 out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+                changed = true;
                 i += len;
             }
             None => {
@@ -367,20 +499,35 @@ fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
             }
         }
     }
-    Cow::Owned(out)
+    if changed {
+        Cow::Owned(out)
+    } else {
+        Cow::Borrowed(s)
+    }
 }
 
-fn redact_visible(s: &[u8]) -> Cow<'_, [u8]> {
+/// With `lines`, every line break stays, and a removal cannot run on over lines
+/// that do not belong to it.
+fn redact_visible(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
     let mut out: Vec<u8> = Vec::new();
     let mut copied = 0; // s[..copied] is already in `out`
     let mut i = 0;
-    let mut runs = Runs::default();
+    let mut runs = Runs { lines, ..Runs::default() };
     while i < s.len() {
         let hit = if at_word_start(s, i) { find_at(s, i, copied, &mut runs) } else { None };
+        let hit = hit.map(
+            |(start, end, label)| if lines { (start, bounded(s, i, start, end), label) } else { (start, end, label) },
+        );
         match hit {
             Some((start, end, label)) if end > start.max(copied) => {
                 out.extend_from_slice(&s[copied..start.max(copied)]);
                 out.extend_from_slice(label);
+                if lines {
+                    for _ in memchr::memchr_iter(b'\n', &s[start.max(copied)..end]) {
+                        out.push(b'\n');
+                        out.extend_from_slice(SWALLOWED);
+                    }
+                }
                 copied = end;
                 i = end;
             }
@@ -394,6 +541,35 @@ fn redact_visible(s: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Cuts a removal at the first line that is not indented below the line of its
+/// key at `i`, except for the line that closes a bracket or quote.
+fn bounded(s: &[u8], i: usize, start: usize, end: usize) -> usize {
+    let own = indent(s, line_start(s, i));
+    let mut at = start;
+    while let Some(p) = memchr::memchr(b'\n', &s[at..end]) {
+        let next = at + p + 1;
+        let closes = matches!(s[next..].trim_ascii_start().first(), Some(b']' | b'}' | b')' | b'"' | b'\'' | b'<'));
+        let key = s[start..].starts_with(b"-----") && crate::ingest::multiline::key_line(line_at(s, next));
+        if indent(s, next) <= own && !closes && !key {
+            return at + p;
+        }
+        at = next;
+    }
+    end
+}
+
+fn line_start(s: &[u8], i: usize) -> usize {
+    memchr::memrchr(b'\n', &s[..i]).map_or(0, |p| p + 1)
+}
+
+fn line_at(s: &[u8], start: usize) -> &[u8] {
+    &s[start..memchr::memchr(b'\n', &s[start..]).map_or(s.len(), |p| start + p)]
+}
+
+fn indent(s: &[u8], start: usize) -> usize {
+    s[start..].iter().take_while(|b| matches!(b, b' ' | b'\t')).count()
+}
+
 /// Ends of runs that were already measured. A run such as `k-k-k-` holds many
 /// word starts, and walking to its end from each would take quadratic time.
 #[derive(Default)]
@@ -405,6 +581,8 @@ struct Runs {
     /// End of the current URL, and its last `@`.
     url: usize,
     at: Option<usize>,
+    /// The text consists of lines that must stay apart.
+    lines: bool,
 }
 
 /// Credentials show their nature within this many bytes.
@@ -524,7 +702,7 @@ fn sibling_names_secret(s: &[u8], i: usize) -> bool {
         let n = object[at..].iter().take_while(|&&b| wordy(b)).count();
         if n > 0 && is_name(&object[at..at + n]) {
             let rest = &object[at + n..];
-            let gap = rest.iter().take(12).take_while(|b| b" \"'\\:=>\n\t".contains(b)).count();
+            let gap = rest.iter().take(12).take_while(|b| b" \"'`$@\\:=>\n\t".contains(b)).count();
             let name = rest[gap..].iter().take(96).take_while(|&&b| wordy(b)).count();
             if rest[..gap].iter().any(|b| matches!(b, b':' | b'=')) && is_secret_key(&rest[gap..gap + name]) {
                 return true;
@@ -555,7 +733,7 @@ type Hit = (usize, usize, &'static [u8]);
 
 fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     match s[i] {
-        b'-' if s[i..].starts_with(b"-----") => return pem(s, i),
+        b'-' if s[i..].starts_with(b"-----") => return pem(s, i, runs.lines),
         b'-' => return command_flag(s, i).map(|(a, b)| (a, b, REDACTED)),
         0x80.. => {
             let key = NATIVE_KEYS.iter().find(|k| s[i..].starts_with(k.as_bytes()))?;
@@ -572,8 +750,11 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     if let Some(end) = webhook(s, i) {
         return Some((i, end, REDACTED));
     }
-    // Keys are examined once, from their first character.
-    if i == 0 || !wordy(s[i - 1]) || s[i - 1] == b'-' && (i == 1 || !wordy(s[i - 2]) || s[i - 2] == b'-') {
+    // Keys are examined once, from their first letter or digit: `_password`,
+    // `.password` and `__token__` are names, too.
+    let signs = s[..i].iter().rev().take(16).take_while(|b| matches!(b, b'_' | b'.' | b'-')).count();
+    let first = signs == 16 || signs == i || !wordy(s[i - signs - 1]);
+    if first || s[i - 1] == b'-' && (i == 1 || !wordy(s[i - 2]) || s[i - 2] == b'-') {
         if let Some((start, end)) = keyed_value(s, i, runs) {
             return Some((start, end, REDACTED));
         }
@@ -717,6 +898,13 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
             }
         }
     }
+    // What stands before the name decides how it is quoted.
+    let lead = i - s[..i].iter().rev().take(16).take_while(|b| matches!(b, b'_' | b'.')).count();
+    if let Some(hit) = auth_value(s, lead, i, end) {
+        return Some(hit);
+    }
+    // "$password", "@password"
+    let lead = lead - usize::from(lead > 0 && matches!(s[lead - 1], b'$' | b'@'));
     let key = &s[i..end];
     let in_query = start > 0 && matches!(s[start - 1], b'?' | b'&');
     let known =
@@ -728,17 +916,128 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
         || escaped()
         || in_query && QUERY_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
         || key.eq_ignore_ascii_case(b"IDENTIFIED")
-        || is_value(key) && (named_secret(&s[..i]) || sibling_names_secret(s, i));
+        || is_value(key) && (named_secret(&s[..i]) || sibling_names_secret(s, i) || line_names_secret(s, i));
     if secret {
-        value_after(s, i, end, key)
+        value_after(s, lead, end, key)
     } else {
         None
     }
 }
 
+/// `"auth":"x"` of Docker, `_auth=x` of npm, `AUTH PLAIN x` of SMTP and
+/// `"AUTH" "x"` of Redis. The bare word is too common to be a secret name.
+fn auth_value(s: &[u8], lead: usize, i: usize, end: usize) -> Option<(usize, usize)> {
+    const KINDS: &[&[u8]] = &[
+        b"ok",
+        b"ldap",
+        b"oauth",
+        b"oauth2",
+        b"basic",
+        b"bearer",
+        b"saml",
+        b"sso",
+        b"enabled",
+        b"disabled",
+        b"success",
+        b"failure",
+        b"plain",
+        b"login",
+        b"cram-md5",
+        b"xoauth2",
+        b"mechanism",
+        b"digest-md5",
+        b"scram-sha-256",
+        b"command",
+        b"password",
+        b"method",
+        b"type",
+        b"error",
+    ];
+    let key = &s[i..end];
+    if !key.eq_ignore_ascii_case(b"auth") {
+        return None;
+    }
+    let harmless = |v: &[u8]| {
+        v.is_empty() || v.starts_with(b"<REDACTED") || KINDS.iter().chain(HARMLESS).any(|k| v.eq_ignore_ascii_case(k))
+    };
+    let quoted = lead > 0 && s[lead - 1] == b'"';
+    if key == b"AUTH" {
+        let rest = &s[end..];
+        for kind in [&b" PLAIN "[..], b" LOGIN ", b" XOAUTH2 ", b" CRAM-MD5 "] {
+            if let Some(v) = rest.strip_prefix(kind) {
+                let n = v.iter().take_while(|&&b| !ends_value(b)).count();
+                return (!harmless(&v[..n])).then_some((end + kind.len(), end + kind.len() + n));
+            }
+        }
+        // As a user name can come first, everything up to the end of the line goes.
+        if quoted && rest.starts_with(b"\" \"") {
+            return Some((end + 3, end + memchr::memchr(b'\n', rest).unwrap_or(rest.len())));
+        }
+    }
+    if !quoted && lead == i {
+        return None;
+    }
+    let (start, stop) = value_after(s, lead, end, b"_auth")?;
+    // An object of settings has names of its own.
+    (!harmless(&s[start..stop]) && !matches!(s[start], b'{' | b'[')).then_some((start, stop))
+}
+
+/// The members of a YAML entry stand on lines of their own:
+/// `- name: DB_PASSWORD`, `type: string`, `value: x`, in any order.
+fn line_names_secret(s: &[u8], i: usize) -> bool {
+    const LINES: usize = 6;
+    // A window, as a long line can hold this key many times.
+    let from = i.saturating_sub(200);
+    let start = match memchr::memrchr(b'\n', &s[from..i]) {
+        Some(p) => from + p + 1,
+        None if from == 0 => 0,
+        None => return false,
+    };
+    let entry = |at: usize| {
+        let line = line_at(s, at);
+        let line = line.trim_ascii_start();
+        let line = line.strip_prefix(b"- ").unwrap_or(line);
+        line.trim_ascii_start()
+    };
+    // The key has to be the first word on its line.
+    if !matches!(s[start..i].trim_ascii(), b"" | b"-" | b"\"" | b"- \"") {
+        return false;
+    }
+    let names = |at: usize| {
+        let line = entry(at);
+        let Some(colon) = line.iter().take(16).position(|&b| b == b':') else { return false };
+        let trim = |s: &[u8]| -> Vec<u8> {
+            s.iter().copied().filter(|b| !matches!(b, b'"' | b'\'' | b',' | b' ')).take(97).collect()
+        };
+        is_name(&trim(&line[..colon])) && is_secret_key(&trim(&line[colon + 1..]))
+    };
+    let opens = |at: usize| s[at..].trim_ascii_start().starts_with(b"- ");
+    let mut at = start;
+    for _ in 0..LINES {
+        if at == 0 || opens(at) {
+            break;
+        }
+        at = line_start(s, at - 1);
+        if names(at) {
+            return true;
+        }
+    }
+    let mut at = start;
+    for _ in 0..LINES {
+        at += line_at(s, at).len() + 1;
+        if at >= s.len() || opens(at) {
+            break;
+        }
+        if names(at) {
+            return true;
+        }
+    }
+    false
+}
+
 /// `{"name":"password","value":` with `before` ending just ahead of `value`.
 fn named_secret(before: &[u8]) -> bool {
-    let punct = |b: &u8| matches!(b, b'"' | b'\'' | b'\\' | b' ' | b',' | b':' | b'=' | b'\n');
+    let punct = |b: &u8| matches!(b, b'"' | b'\'' | b'`' | b'\\' | b' ' | b',' | b':' | b'=' | b'\n');
     let skipped = before.iter().rev().take(64).take_while(|b| punct(b)).count();
     let name = &before[..before.len() - skipped];
     let len = name.iter().rev().take(96).take_while(|&&b| wordy(b)).count();
@@ -770,7 +1069,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     let mut j = key_end;
     // Closing quote or bracket of the key, possibly escaped: "key", \"key\", ['key'].
     loop {
-        if matches!(s.get(j), Some(b'"' | b'\'' | b'\\' | b']')) {
+        if matches!(s.get(j), Some(b'"' | b'\'' | b'`' | b'\\' | b']')) {
             j += 1;
         } else if [&b"%22"[..], b"%5D", b"%5d", b"%27"].iter().any(|e| s[j..].starts_with(e)) {
             j += 3;
@@ -808,7 +1107,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     if let Some(at) = listed {
         j = at;
     }
-    let mut separated = listed.is_some();
+    // SET PASSWORD = PASSWORD('x')
+    let call = key.eq_ignore_ascii_case(b"password") && matches!(s[j..], [b'(', b'"' | b'\'', ..]);
+    j += usize::from(call);
+    let mut separated = listed.is_some() || call;
     loop {
         let rest = &s[j..];
         let n = match rest {
@@ -826,6 +1128,13 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         j = spaces(j);
         if s[j..].starts_with(b"%22") {
             j += 3;
+        }
+        if s.get(j) == Some(&b'\n') {
+            match value_below(s, i, j + 1, matches!(before, Some(b'"' | b'\''))) {
+                Below::At(at) => j = at,
+                Below::List(start, end) => return Some((start, end)),
+                Below::Nothing => return None,
+            }
         }
     } else if j == after_key {
         return None;
@@ -845,7 +1154,12 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             let random = word.len() >= 6
                 && word.iter().any(u8::is_ascii_digit)
                 && word.iter().any(|b| !b.is_ascii_digit() && !matches!(b, b'.' | b':' | b'-'));
-            if !quoted && !random && !code {
+            // "machine h login bob password x"
+            let netrc = key == b"password" && {
+                let mut words = s[i.saturating_sub(200)..i].rsplit(|&b| b == b' ').skip(2);
+                words.next() == Some(b"login")
+            };
+            if !quoted && !random && !code && !netrc {
                 return None;
             }
             j += usize::from(rest.first() == Some(&b'('));
@@ -929,6 +1243,47 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     Some((j, j + value.len()))
 }
 
+enum Below {
+    At(usize),
+    List(usize, usize),
+    Nothing,
+}
+
+/// Looks for the value on the line below its key at `i`. It has to be indented,
+/// or quoted like the key.
+fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
+    let deeper = indent(s, next) > indent(s, line_start(s, i));
+    let at = next + indent(s, next);
+    let line = line_at(s, at);
+    let string = matches!(line.first(), Some(b'"' | b'\'' | b'[' | b'{'));
+    // YAML allows the items of a list right below their key.
+    let list = line.starts_with(b"- ") && s[line_start(s, i)..i].trim_ascii().is_empty();
+    if line.is_empty() || !(deeper || quoted && string || list) {
+        return Below::Nothing;
+    }
+    // A mapping has names of its own, which are examined one by one.
+    let mapping = |line: &[u8]| {
+        let line = line.trim_ascii_end();
+        !line.starts_with(b"\"") && (memchr::memmem::find(line, b": ").is_some() || line.ends_with(b":"))
+    };
+    // "Invalid token:" above a stack trace
+    if mapping(line) || line.starts_with(b"at ") || [&b"File \""[..], b"--> "].iter().any(|p| line.starts_with(p)) {
+        return Below::Nothing;
+    }
+    if !line.starts_with(b"- ") {
+        return Below::At(at);
+    }
+    let mut end = at + line.len();
+    while end < s.len() {
+        let item = line_at(s, end + 1).trim_ascii_start();
+        if !item.starts_with(b"- ") || mapping(item) || indent(s, end + 1) != indent(s, next) {
+            break;
+        }
+        end += 1 + line_at(s, end + 1).len();
+    }
+    Below::List(at + 2, end)
+}
+
 /// Whether "pass" is the verdict of a test runner. Each accepted form is one
 /// that a password cannot take, because `PASS: x` may just as well be one.
 fn test_result(s: &[u8], i: usize, end: usize) -> bool {
@@ -953,7 +1308,11 @@ fn test_result(s: &[u8], i: usize, end: usize) -> bool {
             return [&b".test."[..], b".spec.", b"__tests__/"].iter().any(|m| memchr::memmem::find(path, m).is_some());
         }
     }
-    // "pass: 12, fail: 0"
+    // "pass: 12, fail: 0", but not "login user=bob pass=482913 failed=3"
+    let account = before.to_ascii_lowercase();
+    if [&b"user"[..], b"login", b"auth", b"account"].iter().any(|w| memchr::memmem::find(&account, w).is_some()) {
+        return false;
+    }
     let Some(count) = rest.strip_prefix(b": ").or(rest.strip_prefix(b"=")) else { return false };
     let digits = count.iter().take(8).take_while(|b| b.is_ascii_digit()).count();
     let next = &count[digits..];
@@ -1131,12 +1490,16 @@ fn email(s: &[u8], i: usize, sign: usize, copied: usize) -> Option<Hit> {
     ok.then_some((i - local, from + host.len(), b"<EMAIL>"))
 }
 
-fn pem(s: &[u8], i: usize) -> Option<Hit> {
+fn pem(s: &[u8], i: usize, lines: bool) -> Option<Hit> {
     let rest = &s[i..];
     let first_line = rest.len().min(80);
     let first_line = memchr::memchr(b'\n', &rest[..first_line]).unwrap_or(first_line);
     memchr::memmem::find(&rest[..first_line], b"PRIVATE KEY")?;
     if rest.starts_with(b"-----END") {
+        if lines {
+            // Its lines are found by their looks, see `console`.
+            return None;
+        }
         // The beginning was cut off: remove everything before it.
         let after = memchr::memmem::find(&rest[8..first_line.max(8)], b"-----").map_or(first_line, |p| p + 13);
         return Some((0, i + after, REDACTED));
@@ -1310,6 +1673,7 @@ mod tests {
             assert!(!r(s).contains("LEAK1x"), "{s}: {}", r(s));
         }
         assert_eq!(r("pass: 482913"), "pass: <REDACTED>");
+        assert_eq!(r("login user=bob pass=482913 failed=3"), "login user=bob pass=<REDACTED> failed=3");
         assert_eq!(r("login failed pass: 482913"), "login failed pass: <REDACTED>");
     }
 

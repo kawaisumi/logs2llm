@@ -107,6 +107,12 @@ fn worst_cases_stay_fast() {
         ("blank lines", mb("\n")),
         ("unique errors", unique),
         ("time runs backwards", reversed),
+        ("names without values", mb("token:\n")),
+        ("lists of secrets", mb("token:\n- a\n- b\n")),
+        ("one long list", [b"token:\n".to_vec(), mb("- a\n")].concat()),
+        ("values without names", mb("- value: a\n  value: b\n")),
+        ("open brackets below", mb("\"token\": [\n")),
+        ("continued commands", mb("--token \\\n")),
     ];
     // Long lines are cut before most steps, so also try many at the cut size.
     let mut cases = cases;
@@ -134,6 +140,15 @@ fn worst_cases_stay_fast() {
         "a-1.",
         "PASS: ",
         "pass: 1, ",
+        "_",
+        "_a.",
+        "value: ",
+        "&#34;",
+        "&amp;",
+        "\\x22",
+        "\\u0022token",
+        "\"AUTH\" ",
+        "$token@",
     ] {
         let line = |i: u8| format!("ERROR w{} {}\n", (b'g' + i) as char, part.repeat(16_000 / part.len()));
         cases.push(("many long lines", (0..18).flat_map(|i| line(i).into_bytes()).collect()));
@@ -272,6 +287,21 @@ fn far_off_times_are_ignored() {
     let r = a.finish();
     assert!(r.time_range.unwrap().1 < 1_777_700_000_000, "{:?}", r.time_range);
     assert!(r.timeline.len() > 5);
+}
+
+/// The same at the start of a log, where the wrong time comes first.
+#[test]
+fn errors_do_not_begin_before_the_first_one() {
+    for year in [2000, 2010, 2020] {
+        let mut log = format!("{year}-01-01 00:00:00 INFO boot\n");
+        log += &(0..300).map(|i| format!("2026-05-01 10:{:02}:{:02} ERROR boom\n", i / 60, i % 60)).collect::<String>();
+        let mut a = Analyzer::new(Config::default());
+        a.feed(log.as_bytes()).unwrap();
+        let r = a.finish();
+        let first = 1_777_629_600_000;
+        assert!(r.onset.is_none_or(|t| t >= first), "{year}: {:?}", r.onset);
+        assert!(r.templates.iter().find(|t| t.count == 300).unwrap().first_seen.unwrap() >= first);
+    }
 }
 
 /// The tree must stop growing when the templates run out.
