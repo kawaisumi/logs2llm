@@ -69,3 +69,7 @@ PWD=/srv/app
 <input value="Send" name="submit">
 region: Some("eu")
 token: missing {"code":1}
+usage tokens=1532 max_tokens=4096
+{"prompt_tokens": 120, "audio_tokens": 80, "thinking_tokens": 12}
+object has keys: id, name
+stop_tokens: ["END", "STOP"]

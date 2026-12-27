@@ -124,6 +124,27 @@ const SECRET_ENDINGS: &[&[u8]] = &[
     b"connectionstring",
     b"signature",
 ];
+/// Words before "tokens" that make it a count of a language model or a parser.
+/// Other counts are recognized by their value, see `value_after`.
+const COUNTED: &[&[u8]] = &[
+    b"max",
+    b"min",
+    b"total",
+    b"num",
+    b"input",
+    b"output",
+    b"prompt",
+    b"completion",
+    b"cached",
+    b"reasoning",
+    b"context",
+    b"new",
+    b"used",
+    b"remaining",
+    b"stop",
+    b"special",
+];
+
 /// Words after a secret word that do not change its meaning. `token_count` is
 /// not secret, `token_value` is.
 const NEUTRAL: &[&[u8]] = &[
@@ -337,7 +358,8 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
         return false;
     };
     // "myapi_key", "pgaccess_key"
-    let glued = |w: &[u8], a: &[u8]| matches!(a, b"api" | b"access" | b"private" | b"secret") && w.ends_with(a);
+    let glued =
+        |w: &[u8], a: &[u8]| matches!(a, b"api" | b"access" | b"private" | b"secret" | b"recovery") && w.ends_with(a);
     let pair = words.len() > 1 && {
         let w = &words[words.len() - 2][..];
         SECRET_PAIRS.iter().any(|(a, b)| last == b && (w == *a || glued(w, a)))
@@ -346,7 +368,22 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
     if last.ends_with(b"oldpwd") {
         return false;
     }
-    pair || SECRET_WORDS.contains(&&last[..]) || SECRET_ENDINGS.iter().any(|e| last.ends_with(e))
+    if pair || SECRET_WORDS.contains(&&last[..]) || SECRET_ENDINGS.iter().any(|e| last.ends_with(e)) {
+        return true;
+    }
+    // "api_keys", "access_tokens". Only "tokens" also counts something.
+    let Some(one) = last.strip_suffix(b"s").filter(|one| one.len() > 2) else {
+        return false;
+    };
+    if let Some(glued) = one.strip_suffix(b"token") {
+        let kind = if glued.is_empty() && words.len() > 1 { &words[words.len() - 2][..] } else { glued };
+        // "-DmaxTokens"
+        let kind = kind.strip_prefix(b"d").filter(|k| k.is_empty() || COUNTED.contains(k)).unwrap_or(kind);
+        return !kind.is_empty() && !COUNTED.contains(&kind);
+    }
+    let mut single = words.to_vec();
+    single[words.len() - 1].pop();
+    secret_words(&single)
 }
 
 /// Returns `s` without secrets and invisible characters. Borrows when there was
@@ -421,6 +458,14 @@ pub fn may_continue(before: &[u8], line: &[u8]) -> bool {
     // See `value_below`: a value without indentation is quoted or a list.
     let below = before.ends_with(b"\\") || line.first().is_some_and(|b| b" \t\"'[{-".contains(b));
     open && below && ends_with_name(before) || names_value(line) || names_value(before)
+}
+
+/// "password: Foo {": the lines below belong to the secret until it closes.
+pub fn opens_structure(line: &[u8]) -> bool {
+    match line.trim_ascii_end().split_last() {
+        Some((b'(' | b'{' | b'[', before)) if !before.is_empty() => ends_with_name(before),
+        _ => false,
+    }
 }
 
 /// Whether one of the last words is the name of a secret, or cannot be read
@@ -588,8 +633,14 @@ fn explained(s: &[u8], start: usize, end: usize) -> usize {
     if start > 0 && s[start - 1] == b'\n' && start < end && explains(&s[start..end.min(start + 300)]) {
         return start;
     }
-    let mut breaks = memchr::memchr_iter(b'\n', &s[start.min(end)..end]).map(|p| start + p);
-    breaks.find(|&p| explains(&s[p + 1..end.min(p + 300)])).unwrap_or(end)
+    let text = &s[start.min(end)..end];
+    // In a structure that closes, "error: None" is a member like any other. Only
+    // a stack frame shows that the bracket belongs to something else.
+    let last = memchr::memrchr(b'\n', text).map_or(&[][..], |p| text[p + 1..].trim_ascii_start());
+    let closed = matches!(last.first(), Some(b')' | b'}' | b']'));
+    let stops = if closed { stack_frame } else { explains };
+    let mut breaks = memchr::memchr_iter(b'\n', text).map(|p| start + p);
+    breaks.find(|&p| stops(&s[p + 1..end.min(p + 300)])).unwrap_or(end)
 }
 
 /// Cuts a removal at the first line that is not indented below the line of its
@@ -1336,7 +1387,9 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         }
     } else if phrase && !HARMLESS[..HARMLESS.len() - 1].contains(&&s[j..unquoted_end(s, j)]) {
         let line_end = line_end();
-        j + s[j..line_end].iter().position(|b| matches!(b, b',' | b';' | b'"' | b'\'' | b'`')).unwrap_or(line_end - j)
+        let words = s[j..line_end].iter().position(|b| matches!(b, b',' | b';' | b'"' | b'\'' | b'`'));
+        // "a,b" is one passphrase.
+        words.map_or(line_end, |n| (j + n).max(unquoted_end(s, j)))
     } else {
         let mut end = unquoted_end(s, j);
         // "token: Bearer abc"
@@ -1346,6 +1399,17 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
                 end = unquoted_end(s, next);
             }
         }
+        // "API_KEYS: a, b"
+        let several = lower.ends_with(b"s") && !lower.ends_with(b"ss");
+        while several && s[end..].starts_with(b", ") && !HARMLESS.iter().any(|h| s[j..end].eq_ignore_ascii_case(h)) {
+            let next = unquoted_end(s, end + 2);
+            let word = &s[end + 2..next];
+            let ends = matches!(s.get(next), None | Some(b',' | b'\n' | b']' | b'}' | b')' | b'"' | b'\'' | b'\\'));
+            if word.is_empty() || !ends || word.iter().any(|b| b"=:<\"'\\{[(".contains(b)) {
+                break;
+            }
+            end = next;
+        }
         end
     };
     let value = &s[j..end.min(s.len())];
@@ -1353,7 +1417,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     let word = word.strip_suffix(b".").unwrap_or(word);
     // sig=11 is a signal.
     let signal = lower == b"sig" && word.len() <= 2 && word.iter().all(u8::is_ascii_digit);
+    // audio_tokens=1532
+    let count = lower.ends_with(b"tokens") && value.iter().all(|b| b.is_ascii_digit() || b"., []".contains(b));
     if signal
+        || count
         || value.is_empty()
         || word.starts_with(b"<REDACTED")
         || HARMLESS.iter().any(|h| word.eq_ignore_ascii_case(h))
@@ -1431,6 +1498,8 @@ fn call_end(s: &[u8], j: usize) -> Option<usize> {
     let near = &s[..s.len().min(j + 4096)];
     let mut depth = 0usize;
     let mut k = j + at;
+    // Where the value ends if the structure does not close.
+    let mut stop = None;
     while k < near.len() {
         match s[k] {
             b'(' | b'{' | b'[' => depth += 1,
@@ -1445,7 +1514,7 @@ fn call_end(s: &[u8], j: usize) -> Option<usize> {
                 let open = matches!(s[..k].trim_ascii_end().last(), Some(b',' | b'(' | b'{' | b'['));
                 let closes = matches!(near[k..].trim_ascii_start().first(), Some(b')' | b'}' | b']'));
                 if !open && !closes {
-                    return Some(k);
+                    stop.get_or_insert(k);
                 }
             }
             q @ (b'"' | b'\'') => {
@@ -1460,9 +1529,8 @@ fn call_end(s: &[u8], j: usize) -> Option<usize> {
         }
         k += 1;
     }
-    // It does not close.
     let k = k.min(s.len());
-    Some(k + line_at(s, k).len())
+    Some(stop.unwrap_or_else(|| k + line_at(s, k).len()))
 }
 
 /// Whether a line tells what went wrong or where. Nothing that a line above it
@@ -1475,8 +1543,12 @@ pub fn explains(line: &[u8]) -> bool {
             .iter()
             .any(|e| w.len() >= e.len() && w[w.len() - e.len()..].eq_ignore_ascii_case(e))
     };
+    stack_frame(line) || line.get(word) == Some(&b':') && names(&line[..word])
+}
+
+fn stack_frame(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
     [&b"at "[..], b"File \"", b"Caused by", b"... "].iter().any(|p| line.starts_with(p))
-        || line.get(word) == Some(&b':') && names(&line[..word])
 }
 
 enum Below {
@@ -1958,6 +2030,8 @@ mod tests {
             ("f(token=\"abc\", user=1)", "f(token=\"<REDACTED>\", user=1)"),
             ("f(token=\"abc\"); bob", "f(token=\"<REDACTED>\"); bob"),
             ("{\"token\":[\"abc\"],\"user\":1}", "{\"token\":<REDACTED>,\"user\":1}"),
+            ("API_KEYS: abc, def, user: bob", "API_KEYS: <REDACTED>, user: bob"),
+            ("API_KEYS=abc, retrying soon", "API_KEYS=<REDACTED>, retrying soon"),
             ("token=\"abc\" user=bob", "token=\"<REDACTED>\" user=bob"),
         ] {
             assert_eq!(r(s), clean);

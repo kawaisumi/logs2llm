@@ -59,12 +59,15 @@ Name the test in the rule. Each rule below came from a real bug.
 17. **Test masking as a grid, not case by case.** Four attack rounds each found the neighbor of a notation that had just been
     fixed. A new name form, quote, separator, line layout or line prefix goes into the lists of `masking_grid.rs`, where it is
     combined with all the others, and its harmless counterpart goes into `HARMLESS` or `ordinary_lines.txt`.
+    Names include plurals (`API_KEYS`), whose harmless neighbors are counts (`prompt_tokens`).
     Test values need symbols, not only letters and digits: five rounds missed that `&` ended a password.
     Tests: `masking_grid.rs::every_name_in_every_style`, `every_layout_in_every_report`, `no_piece_of_a_random_password_stays`,
     `ordinary_names_keep_their_values`, `ordinary_lines_stay`, `redact::tests::neighbors_of_a_value_stay`.
 18. **Text joined for the search of a secret may only lose what belongs to the secret.** A line with its own time or level is never
     joined to the one before, and a removal stops at a stack frame or an error (`redact::explains`), whatever was left open above.
-    Tests: `masking_grid.rs::no_half_secret_hides_the_next_line`, `nothing_hides_the_cause`.
+    The one exception is a structure below a secret name that closes: all its members belong to it, whatever they are called, down
+    to a stack frame. Three rounds of guessing the end from single lines each leaked or hid something.
+    Tests: `masking_grid.rs::no_half_secret_hides_the_next_line`, `nothing_hides_the_cause`, `every_layout_in_every_report`.
 19. **A new search is a new way to hang.** A quadratic search came back after it had been fixed, because its slow input was not in
     the list of slow inputs. Time is therefore checked by its growth, for every notation of the grid in every place. A new place
     where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`. Scanning back to the start of a line
