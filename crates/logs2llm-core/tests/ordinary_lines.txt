@@ -68,3 +68,4 @@ PWD=/srv/app
 <property name="region">eu</property>
 <input value="Send" name="submit">
 region: Some("eu")
+token: missing {"code":1}

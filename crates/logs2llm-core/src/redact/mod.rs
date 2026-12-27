@@ -511,7 +511,9 @@ fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
         // An escaped space stays as well, except next to a separator: a real one
         // would end an unquoted value.
         let part = |len: usize| {
-            !out.last().is_some_and(|b| b":=,{[".contains(b)) && !matches!(s.get(i + len), Some(b'=' | b':'))
+            !out.last().is_some_and(|b| b":=,{[".contains(b))
+                && !out[out.len().saturating_sub(6)..].eq_ignore_ascii_case(b"bearer")
+                && !matches!(s.get(i + len), Some(b'=' | b':'))
         };
         match found.filter(|&(c, len)| !matches!(c, '\n' | '\r') && !(c == ' ' && part(len))) {
             Some((c, len)) => {
@@ -688,7 +690,7 @@ fn redact_value(v: &mut serde_json::Value) -> bool {
 
 /// Members that hold the name and the value of a setting or header.
 fn is_name(key: &[u8]) -> bool {
-    [&b"name"[..], b"key", b"k", b"header", b"variable", b"field"].iter().any(|n| key.eq_ignore_ascii_case(n))
+    [&b"name"[..], b"key", b"k", b"id", b"header", b"variable", b"field"].iter().any(|n| key.eq_ignore_ascii_case(n))
 }
 
 pub fn is_value(key: &[u8]) -> bool {
@@ -961,6 +963,8 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
         || in_query && QUERY_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
         || key.eq_ignore_ascii_case(b"IDENTIFIED")
         || is_value(key)
+            // A lone letter only as a member. It is common, and the search is slow.
+            && (key.len() > 1 || start > 0 && matches!(s[start - 1], b'"' | b'\''))
             && (named_secret(&s[..i])
                 || sibling_names_secret(s, i)
                 || tag_names_secret(s, i)
@@ -1141,6 +1145,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         return (len > 0).then_some((text, text + len));
     }
     if let Some(at) = attribute(s, i, j) {
+        if s[at..].starts_with(b"<![CDATA[") {
+            let end = memchr::memmem::find(&s[at..], b"]]>").map_or(s.len(), |p| at + p);
+            return (end > at + 9).then_some((at + 9, end));
+        }
         let len = memchr::memchr(b'<', &s[at..]).unwrap_or(s.len() - at);
         return (len > 0 && !s[at..].starts_with(b"<REDACTED")).then_some((at, at + len));
     }
@@ -1228,6 +1236,19 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     }
     if separated && listed.is_none() {
         j = literal(s, j);
+        if let Some(end) = call_end(s, j) {
+            return Some((j, end));
+        }
+        // """x"""
+        if let Some(q @ (b"\"\"\"" | b"'''")) = s.get(j..j + 3) {
+            let text = &s[j + 3..s.len().min(j + 4096)];
+            let len = memchr::memmem::find(text, q)
+                .or_else(|| memchr::memchr(b'\n', text))
+                .unwrap_or_else(|| s[j + 3..].iter().take_while(|b| **b != b'\n').count());
+            if len > 0 {
+                return (!text.starts_with(b"<REDACTED")).then_some((j + 3, j + 3 + len));
+            }
+        }
     }
     let mut quote = None;
     let mut escapes = 0;
@@ -1268,7 +1289,11 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             return None;
         }
     }
-    if key == b"PWD" && is_directory(&s[j..unquoted_end(s, j)]) {
+    let account = || {
+        let near = s[i.saturating_sub(200)..i].to_ascii_lowercase();
+        near.contains(&b';') || [&b"uid"[..], b"user"].iter().any(|w| memchr::memmem::find(&near, w).is_some())
+    };
+    if key == b"PWD" && !account() && is_directory(&s[j..unquoted_end(s, j)]) {
         return None;
     }
     // Several words: "passphrase: correct horse", "password: the x".
@@ -1319,7 +1344,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
 }
 
 /// Skips what a programming language puts between the separator and the quote:
-/// `Some("x")`, `b'x'`, `r#"x"#`, and the type in `password: str = 'x'`.
+/// `b'x'`, `r#"x"#`, and the type in `password: str = 'x'`.
 /// Returns `j` when no such literal follows. What is skipped stays visible, so it
 /// must not be able to hold a value: `password=x name="y"`.
 fn literal(s: &[u8], j: usize) -> usize {
@@ -1338,8 +1363,8 @@ fn literal(s: &[u8], j: usize) -> usize {
     ];
     let rest = &s[j..s.len().min(j + LOOK)];
     let count = |at: usize, f: &dyn Fn(u8) -> bool| rest[at..].iter().take_while(|b| f(**b)).count();
-    let mut at = if rest.starts_with(b"new ") { 4 } else { 0 };
-    let kind = at + usize::from(rest.first() == Some(&b'&'));
+    let mut at = 0;
+    let kind = [&b"&'static "[..], b"&"].iter().find(|p| rest.starts_with(p)).map_or(0, |p| p.len());
     let name = kind + count(kind, &|b| b.is_ascii_alphabetic());
     if TYPES.contains(&&rest[kind..name]) {
         // "Option<String> = ", "string | null = "
@@ -1354,21 +1379,58 @@ fn literal(s: &[u8], j: usize) -> usize {
             at = end + 3;
         }
     }
-    let typed = at;
-    // Names of functions, as in "Some(Secret(".
-    for _ in 0..4 {
-        let prefix = at + count(at, &|b| b"bBuUrRfFlL8@$".contains(&b)).min(3);
-        let hashes = prefix + count(prefix, &|b| b == b'#');
-        if matches!(rest.get(hashes + count(hashes, &|b| b == b'\\')), Some(b'"' | b'\'')) {
-            return j + hashes;
-        }
-        let name = count(at, &|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b':' | b'.'));
-        if name == 0 || rest.get(at + name) != Some(&b'(') {
-            break;
-        }
-        at += name + 1;
+    let prefix = at + count(at, &|b| b"bBuUrRfFlL8@$".contains(&b)).min(3);
+    let hashes = prefix + count(prefix, &|b| b == b'#');
+    match rest.get(hashes + count(hashes, &|b| b == b'\\')) {
+        Some(b'"' | b'\'') => j + hashes,
+        _ => j + at,
     }
-    j + typed
+}
+
+/// End of a value that a program wrote as a call or a structure, over several
+/// lines or not: `Some("x")`, `[]byte("x")`, `Password { inner: "x" }`. All of it
+/// goes, as a password can look like the name of a function.
+fn call_end(s: &[u8], j: usize) -> Option<usize> {
+    let rest = &s[j..s.len().min(j + LOOK)];
+    let new = if rest.starts_with(b"new ") { 4 } else { 0 };
+    let name = rest[new..].iter().take_while(|&&b| wordy(b) || b"[]:&*".contains(&b)).count();
+    let at = match &rest[new + name..] {
+        [b'(', ..] => new + name,
+        // Not "token: missing {…}".
+        [b' ', b'{', ..] if rest[new].is_ascii_uppercase() => new + name + 1,
+        [b'{', ..] => new + name,
+        _ => return None,
+    };
+    if name == 0 {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut k = j + at;
+    while k < s.len() && k < j + 4096 {
+        match s[k] {
+            b'(' | b'{' | b'[' => depth += 1,
+            b')' | b'}' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(k + 1);
+                }
+            }
+            q @ (b'"' | b'\'') => {
+                let escapes = s[j..k].iter().rev().take_while(|b| **b == b'\\').count();
+                k = closing_quote(s, k + 1, q, escapes) + escapes;
+            }
+            _ => {}
+        }
+        k += 1;
+    }
+    // It does not close, as when "}" became an event of its own: the rest of the
+    // line and the lines indented below it.
+    let own = indent(s, line_start(s, j));
+    let mut end = j + line_at(s, j).len();
+    while end < s.len() && indent(s, end + 1) > own {
+        end += 1 + line_at(s, end + 1).len();
+    }
+    Some(end)
 }
 
 enum Below {
@@ -1381,13 +1443,11 @@ enum Below {
 /// or quoted like the key.
 fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
     let own = &s[line_start(s, i)..i];
-    // "error: missing secrets:", "Error: bad credentials:" and other sentences.
+    // "error: bad credentials:" and "Generated admin password:" end in a name, too.
     let word = own
         .strip_suffix(b" ")
         .map(|o| &o[o.len() - o.iter().rev().take(LOOK).take_while(|b| b.is_ascii_alphabetic()).count()..]);
-    if word.is_some_and(|w| !w.is_empty() && !w.iter().all(u8::is_ascii_uppercase)) {
-        return Below::Nothing;
-    }
+    let sentence = word.is_some_and(|w| !w.is_empty() && !w.iter().all(u8::is_ascii_uppercase));
     let deeper = indent(s, next) > indent(own, 0);
     let at = next + indent(s, next);
     let line = line_at(s, at);
@@ -1404,6 +1464,10 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
     };
     // "Invalid token:" above a stack trace
     if mapping(line) || line.starts_with(b"at ") || [&b"File \""[..], b"--> "].iter().any(|p| line.starts_with(p)) {
+        return Below::Nothing;
+    }
+    // Below a sentence, several words are a reason and a list is a list of names.
+    if sentence && !string && line.trim_ascii_end().contains(&b' ') {
         return Below::Nothing;
     }
     if !line.starts_with(b"- ") {
@@ -1540,19 +1604,19 @@ fn child(s: &[u8], mut at: usize) -> usize {
 /// content starts. `j` follows the quote that closes the name.
 fn attribute(s: &[u8], i: usize, j: usize) -> Option<usize> {
     let quote = s[..i].iter().rev().take(200).position(|b| matches!(b, b'"' | b'\''))?;
-    let before = &s[i.saturating_sub(quote + 12)..i - quote - 1];
-    let before = before.strip_suffix(b"=")?;
+    let before = &s[i.saturating_sub(quote + 14)..i - quote - 1];
+    let before = before.trim_ascii_end().strip_suffix(b"=")?.trim_ascii_end();
     let name = before.iter().rev().take_while(|&&b| wordy(b)).count();
     if !is_name(&before[before.len() - name..]) || !matches!(s.get(j - 1), Some(b'"' | b'\'')) {
         return None;
     }
     let tag = &s[j..s.len().min(j + 200)];
-    let end = tag.iter().position(|b| matches!(b, b'<' | b'>' | b'\n')).filter(|&e| tag[e] == b'>')?;
+    let end = tag.iter().position(|b| matches!(b, b'<' | b'>')).filter(|&e| tag[e] == b'>')?;
     // <add name="password" value="x"/> has its value in the tag.
     if end > 0 && tag[end - 1] == b'/' {
         return None;
     }
-    Some(child(s, j + end + 1)).filter(|&at| s.get(at).is_some_and(|b| *b != b'<'))
+    Some(child(s, j + end + 1)).filter(|&at| s.get(at).is_some_and(|b| *b != b'<' || s[at..].starts_with(b"<![CDATA[")))
 }
 
 /// The attributes of `<input value="x" name="password">`, in any order.
@@ -1862,6 +1926,8 @@ mod tests {
         ] {
             assert!(!r(s).contains("LEAK1x"), "{s}: {}", r(s));
         }
+        assert!(!r("UID=sa;PWD=/secret/word;").contains("secret"));
+        assert!(!r("Bearer\\u0020LEAK1x0123").contains("LEAK1x"));
         assert_eq!(r("pass: 482913"), "pass: <REDACTED>");
         assert_eq!(r("login user=bob pass=482913 failed=3"), "login user=bob pass=<REDACTED> failed=3");
         assert_eq!(r("login failed pass: 482913"), "login failed pass: <REDACTED>");
