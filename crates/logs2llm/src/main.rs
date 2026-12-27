@@ -1,5 +1,8 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use logs2llm_core::{Analyzer, Config, Format, HeuristicCounter, Level, RenderOptions, Report, Side, TokenCounter};
+use flate2::read::MultiGzDecoder;
+use logs2llm_core::{
+    sanitize, Analyzer, Config, Format, HeuristicCounter, Level, RenderOptions, Report, Side, TokenCounter,
+};
 use std::fs::File;
 use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -7,20 +10,23 @@ use std::process::ExitCode;
 
 /// Compress huge logs into an LLM-ready error report that fits a token budget.
 ///
-/// Without a command it reads standard input:
+///   logs2llm app.log
 ///   kubectl logs deploy/api --since=1h | logs2llm --max-tokens 3000
+///   logs2llm diff before.log after.log
 #[derive(Parser)]
 #[command(version, verbatim_doc_comment, args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
+    /// Log files, plain or gzip ("-" is standard input, also the default)
+    files: Vec<PathBuf>,
     #[command(flatten)]
     options: Options,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Summarize one or more log files ("-" is standard input)
+    /// Summarize one or more log files, the same as without a command
     Analyze {
         #[arg(required = true)]
         files: Vec<PathBuf>,
@@ -91,24 +97,19 @@ fn main() -> ExitCode {
 fn run(cli: Cli) -> io::Result<()> {
     match cli.command {
         None => {
-            if io::stdin().is_terminal() {
+            let files = if !cli.files.is_empty() {
+                cli.files
+            } else if io::stdin().is_terminal() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "no input. Pipe a log into logs2llm, or run `logs2llm analyze FILE`. See --help.",
+                    "no input. Run `logs2llm FILE`, or pipe a log into logs2llm. See --help.",
                 ));
-            }
-            let mut a = analyzer(&cli.options);
-            a.feed(io::stdin().lock())?;
-            print(&a.finish(), "stdin", &cli.options)
+            } else {
+                vec!["-".into()]
+            };
+            analyze(&files, &cli.options)
         }
-        Some(Command::Analyze { files, options }) => {
-            let mut a = analyzer(&options);
-            for f in &files {
-                a.feed(open(f)?).map_err(|e| in_file(f, e))?;
-            }
-            let names: Vec<String> = files.iter().map(|f| name(f)).collect();
-            print(&a.finish(), &names.join(", "), &options)
-        }
+        Some(Command::Analyze { files, options }) => analyze(&files, &options),
         Some(Command::Diff { baseline, incident, options }) => {
             let mut a = analyzer(&options);
             a.feed_side(open(&baseline)?, Side::Baseline).map_err(|e| in_file(&baseline, e))?;
@@ -117,6 +118,15 @@ fn run(cli: Cli) -> io::Result<()> {
             print(&a.finish_diff(), &title, &options)
         }
     }
+}
+
+fn analyze(files: &[PathBuf], options: &Options) -> io::Result<()> {
+    let mut a = analyzer(options);
+    let names: Vec<String> = files.iter().map(|f| name(f)).collect();
+    for (f, name) in files.iter().zip(&names) {
+        a.feed_named(open(f)?, Side::Incident, name).map_err(|e| in_file(f, e))?;
+    }
+    print(&a.finish(), &names.join(", "), options)
 }
 
 fn analyzer(o: &Options) -> Analyzer {
@@ -135,20 +145,43 @@ fn analyzer(o: &Options) -> Analyzer {
     })
 }
 
+/// Opens a log, unpacking gzip on the way.
 fn open(path: &Path) -> io::Result<Box<dyn Read>> {
+    let mut raw: Box<dyn Read> = if path.as_os_str() == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(File::open(path).map_err(|e| in_file(path, e))?)
+    };
+    let mut start = Vec::new();
+    raw.by_ref().take(6).read_to_end(&mut start).map_err(|e| in_file(path, e))?;
+    let other = match &start[..] {
+        [0x1f, 0x8b, ..] => return Ok(Box::new(MultiGzDecoder::new(io::Cursor::new(start).chain(raw)))),
+        [0x28, 0xb5, 0x2f, 0xfd, ..] => "zstd -dc",
+        [0xfd, b'7', b'z', b'X', b'Z', ..] => "xz -dc",
+        [b'B', b'Z', b'h', b'1'..=b'9', 0x31, 0x41] => "bzip2 -dc",
+        [b'P', b'K', 3, 4, ..] => "unzip -p",
+        _ => return Ok(Box::new(io::Cursor::new(start).chain(raw))),
+    };
+    let message = format!("compressed. Unpack it first: {other} FILE | logs2llm");
+    Err(in_file(path, io::Error::new(io::ErrorKind::InvalidData, message)))
+}
+
+fn label(path: &Path) -> String {
     if path.as_os_str() == "-" {
-        return Ok(Box::new(io::stdin().lock()));
+        "stdin".into()
+    } else {
+        path.to_string_lossy().into_owned()
     }
-    File::open(path).map(|f| Box::new(f) as _).map_err(|e| in_file(path, e))
 }
 
 fn in_file(path: &Path, e: io::Error) -> io::Error {
-    io::Error::new(e.kind(), format!("{}: {e}", path.display()))
+    io::Error::new(e.kind(), format!("{}: {e}", sanitize(&label(path))))
 }
 
 /// Only the file name: directories can reveal user and customer names.
 fn name(path: &Path) -> String {
-    path.file_name().map_or_else(|| "stdin".into(), |n| n.to_string_lossy().into_owned())
+    path.file_name()
+        .map_or_else(|| "stdin".into(), |n| if n == "-" { "stdin".into() } else { n.to_string_lossy().into_owned() })
 }
 
 fn print(report: &Report, source: &str, o: &Options) -> io::Result<()> {
@@ -159,7 +192,7 @@ fn print(report: &Report, source: &str, o: &Options) -> io::Result<()> {
             OutputFormat::Json => Format::Json,
         },
         max_tokens: o.max_tokens as usize,
-        source: if source == "-" { "stdin".into() } else { source.into() },
+        source: source.into(),
     };
     let text = logs2llm_core::render(report, &options);
     let mut out = io::stdout().lock();

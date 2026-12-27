@@ -51,6 +51,11 @@ impl Template {
         s
     }
 
+    /// Whether the token at this position differs between messages.
+    pub fn varies(&self, token: usize) -> bool {
+        self.tokens.get(token).is_none_or(Option::is_none)
+    }
+
     fn remember(&mut self, value: &[u8]) {
         if self.examples.len() < MAX_EXAMPLES {
             let v = String::from_utf8_lossy(&value[..value.len().min(80)]).into_owned();
@@ -90,6 +95,11 @@ impl Drain {
         }
     }
 
+    /// Size of the prefix tree.
+    pub fn nodes(&self) -> usize {
+        self.leaves.len()
+    }
+
     /// Hashes a masked message together with everything that separates templates.
     pub fn key(level: Level, signature: u64, m: &Masked) -> u64 {
         let mut key = (signature ^ level as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -117,10 +127,19 @@ impl Drain {
     }
 
     fn search(&mut self, level: Level, signature: u64, exact: bool, m: &Masked) -> (u32, bool) {
-        let mut node = self.child(0, signature.rotate_left(8) ^ (level as u64 + 1), true);
-        node = self.child(node, m.tokens.len() as u64 + 1, true);
-        for t in m.tokens.iter().take(2) {
-            node = self.child(node, if t.variable { WILDCARD } else { t.hash }, false);
+        // Low levels may use at most 80% of the slots.
+        let low = level < Level::Warn;
+        let full = self.used >= self.max_templates || low && self.low_used >= (self.max_templates * 4 / 5).max(1);
+        let first = [signature.rotate_left(8) ^ (level as u64 + 1), m.tokens.len() as u64 + 1];
+        let words = m.tokens.iter().take(2).map(|t| if t.variable { WILDCARD } else { t.hash });
+        let mut node = 0;
+        for (depth, key) in first.into_iter().chain(words).enumerate() {
+            // Without a free slot the tree must not grow either, or a flood of
+            // distinct stack traces would fill the memory with nodes.
+            match self.child(node, key, depth < 2, !full) {
+                Some(n) => node = n,
+                None => return self.spill(level, m),
+            }
         }
         let need = if exact && self.leaves[node as usize].len() < MAX_EXACT {
             1.0
@@ -141,12 +160,7 @@ impl Drain {
             return (id, false);
         }
 
-        // Low levels may use at most 80% of the slots, and never one leaf's worth more.
-        let low = level < Level::Warn;
-        let full = self.used >= self.max_templates
-            || low && self.low_used >= (self.max_templates * 4 / 5).max(1)
-            || self.leaves[node as usize].len() >= MAX_LEAF;
-        if full {
+        if full || self.leaves[node as usize].len() >= MAX_LEAF {
             return self.spill(level, m);
         }
         self.used += 1;
@@ -180,24 +194,27 @@ impl Drain {
         (id, new)
     }
 
-    fn child(&mut self, node: u32, key: u64, unlimited: bool) -> u32 {
+    fn child(&mut self, node: u32, key: u64, unlimited: bool, grow: bool) -> Option<u32> {
         if let Some(&c) = self.nodes.get(&(node, key)) {
-            return c;
+            return Some(c);
         }
         let key = if !unlimited && self.children[node as usize] as usize >= MAX_CHILDREN {
             if let Some(&c) = self.nodes.get(&(node, WILDCARD)) {
-                return c;
+                return Some(c);
             }
             WILDCARD
         } else {
             key
         };
+        if !grow {
+            return None;
+        }
         let id = self.leaves.len() as u32;
         self.nodes.insert((node, key), id);
         self.children[node as usize] += 1;
         self.children.push(0);
         self.leaves.push(Vec::new());
-        id
+        Some(id)
     }
 
     fn generalize(&mut self, id: u32, m: &Masked) {

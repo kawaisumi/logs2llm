@@ -3,8 +3,9 @@
 use crate::budget::{plan, Detail, HeuristicCounter, TokenCounter};
 use crate::diff::Change;
 use crate::ingest::time;
+use crate::slots::show_number;
 use crate::stack::{cause, clip, fold};
-use crate::{Level, Report, TemplateReport};
+use crate::{ExcerptLine, FieldReport, Level, Report, TemplateReport};
 use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
@@ -42,29 +43,48 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     // Safety margin: the estimate can be off by a few percent.
     let budget = max * 95 / 100;
     let r = Renderer { report, options };
-    let important = report
-        .templates
-        .iter()
-        .take_while(|t| report.is_diff && t.change != Some(Change::Gone) || t.score >= 40.0)
-        .count();
-    let noise = report.templates.len() - important;
-    let mut timeline = budget >= 800;
-    let fixed = counter.count(&r.assemble(&[], timeline)) + 8;
-    let mut items = plan(important, noise, budget.saturating_sub(fixed), |i, d| counter.count(&r.item(i, d)) + 2);
-    for (i, d) in &mut items {
-        *d = r.useful(*i, *d);
+    // Nothing beats the log itself when it fits.
+    if options.format != Format::Json {
+        for text in [&report.original, &report.original_compact].into_iter().flatten() {
+            // A token has at most a few dozen characters. Skip hopeless counts.
+            if report.events == 0 || text.len() / 64 > budget {
+                continue;
+            }
+            let whole = if options.format == Format::Markdown { fenced(text) } else { text.clone() };
+            if counter.count(&whole) <= budget {
+                return whole;
+            }
+        }
     }
+    let mut excerpt = r.excerpt(budget, counter);
+    let (mut order, important) = r.order(&excerpt);
+    let mut timeline = budget >= 800;
+    let fixed = counter.count(&r.assemble(&[], &excerpt, timeline)) + 8;
+    let noise = order.len() - important;
+    let mut items =
+        plan(important, noise, budget.saturating_sub(fixed), |i, d| counter.count(&r.item(order[i], d, 88)) + 2);
+    for (i, d) in &mut items {
+        *d = r.useful(order[*i], *d);
+        *i = order[*i];
+    }
+    order.clear();
     // Costs are additive only to a first approximation. Measure the whole.
     loop {
-        let out = r.assemble(&items, timeline);
+        let out = r.assemble(&items, &excerpt, timeline);
         let n = counter.count(&out);
-        if n <= budget || n <= max && items.is_empty() {
+        if n <= budget || n <= max && items.is_empty() && excerpt.is_empty() {
             return out;
         }
         if timeline && items.len() < 4 {
             timeline = false;
-        } else if items.is_empty() {
+        } else if items.is_empty() && excerpt.is_empty() {
             return r.minimal(max, counter);
+        } else if items.len() < 2 && !excerpt.is_empty() {
+            // Drop the lines furthest from a failure.
+            let worst = excerpt.iter().map(|l| l.distance).max().unwrap_or(0);
+            let before = excerpt.len();
+            excerpt.retain(|l| l.distance < worst);
+            debug_assert!(excerpt.len() < before);
         } else if let Some(x) = items.iter_mut().rev().find(|x| x.1 == Detail::Full) {
             x.1 = Detail::Key;
         } else {
@@ -80,6 +100,46 @@ struct Renderer<'a> {
 }
 
 impl Renderer<'_> {
+    /// Lines around failures, in their original order, for console output.
+    fn excerpt(&self, budget: usize, counter: &dyn TokenCounter) -> Vec<&ExcerptLine> {
+        let r = self.report;
+        if r.excerpt.is_empty() {
+            return Vec::new();
+        }
+        // Repetition is what templates are good at.
+        let repeats = r.templates.iter().any(|t| t.level >= Level::Warn && t.count >= 50);
+        let limit = budget * if repeats { 40 } else { 75 } / 100;
+        let mut used = 0;
+        let mut out = Vec::new();
+        for l in &r.excerpt {
+            // Two more for the line break and a share of the gap marks.
+            let c = counter.count(&l.text) + if self.options.format == Format::Json { 6 } else { 2 };
+            if used + c > limit {
+                break;
+            }
+            used += c;
+            out.push(l);
+        }
+        out.sort_unstable_by_key(|l| l.line);
+        out
+    }
+
+    /// Templates in display order, and how many of them are important. What the
+    /// excerpt already shows is left out.
+    fn order(&self, excerpt: &[&ExcerptLine]) -> (Vec<usize>, usize) {
+        let r = self.report;
+        let shown = |t: &TemplateReport| t.count < 5 && excerpt.binary_search_by_key(&t.first_line, |l| l.line).is_ok();
+        let all: Vec<usize> = (0..r.templates.len()).filter(|&i| !shown(&r.templates[i])).collect();
+        let important = all
+            .iter()
+            .take_while(|&&i| {
+                let t = &r.templates[i];
+                r.is_diff && t.change != Some(Change::Gone) || t.score >= 40.0
+            })
+            .count();
+        (all, important)
+    }
+
     fn useful(&self, i: usize, detail: Detail) -> Detail {
         let text = self.options.format != Format::Json;
         if text && fits_one_line(&self.report.templates[i]) {
@@ -89,22 +149,28 @@ impl Renderer<'_> {
         }
     }
 
-    fn item(&self, i: usize, detail: Detail) -> String {
+    /// `number` is the position in the report.
+    fn item(&self, i: usize, detail: Detail, number: usize) -> String {
         let t = &self.report.templates[i];
         match self.options.format {
             Format::Json => self.json_item(t, detail).to_string(),
-            f => self.text_item(t, i, detail, f == Format::Markdown),
+            f => self.text_item(t, number, detail, f == Format::Markdown),
         }
     }
 
-    fn assemble(&self, items: &[(usize, Detail)], timeline: bool) -> String {
+    fn assemble(&self, items: &[(usize, Detail)], excerpt: &[&ExcerptLine], timeline: bool) -> String {
         let r = self.report;
-        let omitted = r.templates.len() - items.len();
         let mut hidden = vec![true; r.templates.len()];
+        if !excerpt.is_empty() {
+            let (rest, _) = self.order(excerpt);
+            hidden.fill(false);
+            rest.iter().for_each(|&i| hidden[i] = true);
+        }
         items.iter().for_each(|x| hidden[x.0] = false);
+        let omitted = hidden.iter().filter(|h| **h).count();
         let hidden_events: u64 = r.templates.iter().zip(&hidden).filter(|x| *x.1).map(|x| x.0.count).sum();
         if self.options.format == Format::Json {
-            return self.json(items, timeline, omitted, hidden_events);
+            return self.json(items, excerpt, timeline, omitted, hidden_events);
         }
         let md = self.options.format == Format::Markdown;
         let mut s = self.heading(md);
@@ -112,18 +178,21 @@ impl Renderer<'_> {
             self.timeline(&mut s);
         }
         let (detailed, lines): (Vec<_>, Vec<_>) = items.iter().partition(|x| x.1 > Detail::Line);
-        for (i, d) in &detailed {
+        if !excerpt.is_empty() {
+            s.push_str(&excerpt_block(excerpt, r.lines, md));
+        }
+        for (k, (i, d)) in detailed.iter().enumerate() {
             s.push('\n');
-            s.push_str(&self.item(*i, *d));
+            s.push_str(&self.item(*i, *d, k + 1));
         }
         if !lines.is_empty() {
-            if !detailed.is_empty() {
+            if !detailed.is_empty() || !excerpt.is_empty() {
                 s.push_str(if md { "\n## Other templates\n" } else { "\nOther templates:\n" });
             } else {
                 s.push('\n');
             }
             for (i, d) in &lines {
-                s.push_str(&self.item(*i, *d));
+                s.push_str(&self.item(*i, *d, 0));
             }
         }
         if omitted > 0 {
@@ -138,7 +207,8 @@ impl Renderer<'_> {
         let title = if r.is_diff { "Log diff" } else { "Log digest" };
         let _ = write!(s, "{}{title}", if md { "# " } else { "" });
         if !self.options.source.is_empty() {
-            let _ = write!(s, ": {}", clip(&self.options.source.replace(['\n', '\r'], " "), 160));
+            // A file name is chosen by whoever made the file.
+            let _ = write!(s, ": {}", file_name(&self.options.source, 160, md));
         }
         s.push('\n');
         if r.is_diff {
@@ -157,6 +227,9 @@ impl Renderer<'_> {
                 time::format(a, true),
                 time::format(b, !same_day(a, b))
             );
+        }
+        if let Some(at) = r.onset {
+            let _ = writeln!(s, "Errors began or jumped around {}.", time::format(at, true));
         }
         if r.templates.is_empty() {
             s.push_str(if r.events == 0 {
@@ -202,36 +275,51 @@ impl Renderer<'_> {
         s
     }
 
-    fn text_item(&self, t: &TemplateReport, i: usize, detail: Detail, md: bool) -> String {
+    fn text_item(&self, t: &TemplateReport, number: usize, detail: Detail, md: bool) -> String {
         let mut s = String::new();
         let one_line = |x: &str, max| clip(&x.replace(['\n', '\t'], " "), max);
         if detail == Detail::Line && fits_one_line(t) {
-            let _ = write!(s, "- [{}] {} | line {}", self.facts(t), t.sample, t.first_line);
-            if let Some(at) = t.first_seen {
-                let _ = write!(s, " | {}", time::format(at, true));
-            }
+            let _ = write!(s, "- [{}] {} | {}", self.facts(t), code(&one_line(&t.sample, 240), md), place(t, md));
             s.push('\n');
             return s;
         }
         if detail == Detail::Line {
-            let _ = write!(s, "- [{}] {}", self.facts(t), one_line(&t.template, 240));
-            if !t.examples.is_empty() && t.level >= Level::Warn {
+            let once = t.count + t.baseline_count == 1;
+            let _ = write!(
+                s,
+                "- [{}] {}",
+                self.facts(t),
+                code(&one_line(if once { &t.sample } else { &t.template }, 240), md)
+            );
+            // Where to look is worth its tokens for problems and rare events.
+            let rare = t.count <= 20 || t.before_onset;
+            let limit = if t.level >= Level::Warn || rare { 3 } else { 1 };
+            let v: Vec<_> = t.values.iter().filter(|f| f.interest > 1).take(limit).map(|f| values(f, 40)).collect();
+            if !v.is_empty() {
+                let _ = write!(s, " | {}", code(&v.join("; "), md));
+            } else if !t.examples.is_empty() && t.level >= Level::Warn {
                 let e: Vec<_> = t.examples.iter().take(3).map(|e| one_line(e, 40)).collect();
-                let _ = write!(s, " (e.g. {})", e.join(", "));
+                let _ = write!(s, " (e.g. {})", code(&e.join(", "), md));
+            }
+            if rare {
+                let _ = write!(s, " | {}", place(t, md));
             }
             if let Some(cause) = cause(&t.stack).filter(|c| !t.template.contains(c)) {
-                let _ = write!(s, " | {}", one_line(cause, 160));
+                let _ = write!(s, " | {}", code(&one_line(cause, 160), md));
             }
             s.push('\n');
             return s;
         }
-        let _ = write!(s, "{}{}. {}", if md { "### " } else { "" }, i + 1, self.facts(t));
-        let _ = write!(s, " | line {}", t.first_line);
+        let _ = write!(s, "{}{}. {}", if md { "### " } else { "" }, number, self.facts(t));
+        let _ = write!(s, " | {}", source_line(t, md));
         if let (Some(a), Some(b)) = (t.first_seen, t.last_seen) {
             let _ = write!(s, " | {}", time::format(a, true));
             if a / 1000 != b / 1000 {
                 let _ = write!(s, " to {}", time::format(b, !same_day(a, b)));
             }
+        }
+        if t.before_onset {
+            s.push_str(" | just before errors began");
         }
         if let Some((at, n)) = t.peak {
             let _ = write!(s, " | peak {n} in {} from {}", duration(self.report.bucket_ms), time::format(at, false));
@@ -239,11 +327,18 @@ impl Renderer<'_> {
         s.push('\n');
         let full = detail == Detail::Full;
         if t.count + t.baseline_count > 1 {
-            // Indented by a marker so that log text cannot pose as a heading.
-            let _ = writeln!(s, "Template: {}", one_line(&t.template, if full { 1000 } else { 400 }));
-            if !t.examples.is_empty() {
+            let _ = writeln!(s, "Template: {}", code(&one_line(&t.template, if full { 1000 } else { 400 }), md));
+            let v: Vec<_> = t
+                .values
+                .iter()
+                .take(if full { 8 } else { 5 })
+                .map(|f| values(f, if full { 100 } else { 60 }))
+                .collect();
+            if !v.is_empty() {
+                let _ = writeln!(s, "Values: {}", code(&v.join("; "), md));
+            } else if !t.examples.is_empty() {
                 let e: Vec<_> = t.examples.iter().map(|e| one_line(e, 60)).collect();
-                let _ = writeln!(s, "Values: {}", e.join(", "));
+                let _ = writeln!(s, "Values: {}", code(&e.join(", "), md));
             }
         }
         let mut block = clip(&t.sample, if full { 1500 } else { 500 });
@@ -257,8 +352,8 @@ impl Renderer<'_> {
             }
         }
         if md {
-            let fence = "`".repeat(longest_run(&block, '`').max(2) + 1);
-            let _ = writeln!(s, "{fence}\n{block}\n{fence}");
+            block.push('\n');
+            s.push_str(&fenced(&block));
         } else {
             for l in block.lines() {
                 let _ = writeln!(s, "    {l}");
@@ -287,7 +382,13 @@ impl Renderer<'_> {
         let full = detail == Detail::Full;
         m.insert("template".into(), json!(clip(&t.template, if full { 1000 } else { 300 })));
         if detail > Detail::Line {
+            if let Some(f) = &t.file {
+                m.insert("file".into(), json!(f));
+            }
             m.insert("first_line".into(), json!(t.first_line));
+            if t.before_onset {
+                m.insert("just_before_errors".into(), json!(true));
+            }
             if let (Some(a), Some(b)) = (t.first_seen, t.last_seen) {
                 m.insert("first_seen".into(), json!(time::format(a, true)));
                 m.insert("last_seen".into(), json!(time::format(b, true)));
@@ -295,7 +396,10 @@ impl Renderer<'_> {
             if let Some((at, n)) = t.peak {
                 m.insert("peak".into(), json!({"start": time::format(at, true), "count": n}));
             }
-            if !t.examples.is_empty() {
+            let v: Vec<_> = t.values.iter().take(6).map(|f| values(f, 80)).collect();
+            if !v.is_empty() {
+                m.insert("values".into(), json!(v));
+            } else if !t.examples.is_empty() {
                 m.insert("values".into(), json!(t.examples));
             }
             m.insert("sample".into(), json!(clip(&t.sample, if full { 1500 } else { 500 })));
@@ -309,11 +413,18 @@ impl Renderer<'_> {
         Value::Object(m)
     }
 
-    fn json(&self, items: &[(usize, Detail)], timeline: bool, omitted: usize, hidden: u64) -> String {
+    fn json(
+        &self,
+        items: &[(usize, Detail)],
+        excerpt: &[&ExcerptLine],
+        timeline: bool,
+        omitted: usize,
+        hidden: u64,
+    ) -> String {
         let r = self.report;
         let levels: Map<String, Value> = r.levels.iter().map(|(l, n)| (l.label().to_lowercase(), json!(n))).collect();
         let mut m = Map::new();
-        m.insert("source".into(), json!(clip(&self.options.source, 160)));
+        m.insert("source".into(), json!(clip(&crate::sanitize(&self.options.source), 160)));
         m.insert("mode".into(), json!(if r.is_diff { "diff" } else { "analyze" }));
         m.insert("lines".into(), json!(r.lines));
         m.insert("events".into(), json!(r.events));
@@ -323,6 +434,13 @@ impl Renderer<'_> {
         m.insert("levels".into(), Value::Object(levels));
         if let Some((a, b)) = r.time_range {
             m.insert("time_range".into(), json!([time::format(a, true), time::format(b, true)]));
+        }
+        if let Some(at) = r.onset {
+            m.insert("errors_began".into(), json!(time::format(at, true)));
+        }
+        if !excerpt.is_empty() {
+            let lines: Vec<String> = excerpt.iter().map(|l| format!("{}: {}", l.line, l.text)).collect();
+            m.insert("excerpt".into(), json!(lines));
         }
         if timeline && r.timeline.iter().map(|x| x.2 as u64).sum::<u64>() >= 10 {
             let step = r.timeline.len().div_ceil(12).max(1);
@@ -341,7 +459,7 @@ impl Renderer<'_> {
         s.push_str(",\"templates\":[");
         for (k, (i, d)) in items.iter().enumerate() {
             s.push_str(if k == 0 { "\n" } else { ",\n" });
-            s.push_str(&self.item(*i, *d));
+            s.push_str(&self.item(*i, *d, 0));
         }
         s.push_str(if items.is_empty() { "]}\n" } else { "\n]}\n" });
         s
@@ -371,13 +489,126 @@ impl Renderer<'_> {
     }
 }
 
-/// A single short error without a stack. One line can show all of it.
+/// A code block that `text`, which ends with a line break, cannot close.
+fn fenced(text: &str) -> String {
+    let fence = "`".repeat(longest_run(text, '`').max(2) + 1);
+    format!("{fence}\n{text}{fence}\n")
+}
+
+/// Log text inside a line of Markdown. As code it cannot become a link, an
+/// image that calls home, or HTML.
+fn code(text: &str, md: bool) -> String {
+    if !md {
+        return text.to_string();
+    }
+    let ticks = "`".repeat(longest_run(text, '`') + 1);
+    let pad = if text.starts_with('`') || text.ends_with('`') { " " } else { "" };
+    format!("{ticks}{pad}{text}{pad}{ticks}")
+}
+
+fn file_name(name: &str, max: usize, md: bool) -> String {
+    let name = clip(&crate::sanitize(name), max);
+    let tame = |c: char| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ' | ',' | '/' | '>');
+    if name.chars().all(tame) {
+        name
+    } else {
+        code(&name, md)
+    }
+}
+
+fn source_line(t: &TemplateReport, md: bool) -> String {
+    match &t.file {
+        Some(f) => format!("{}:{}", file_name(f, 80, md), t.first_line),
+        None => format!("line {}", t.first_line),
+    }
+}
+
+fn place(t: &TemplateReport, md: bool) -> String {
+    let mut s = source_line(t, md);
+    if let Some(at) = t.first_seen {
+        let _ = write!(s, " | {}", time::format(at, true));
+    }
+    if t.before_onset {
+        s.push_str(" | just before errors began");
+    }
+    s
+}
+
+/// One statement about a varying value.
+fn values(f: &FieldReport, width: usize) -> String {
+    let show = |v: &str| clip(&v.replace(['\n', '\t'], " "), width);
+    let name = if f.name.is_empty() { String::new() } else { format!("{} ", f.name) };
+    let percent = |x: f64| (x * 100.0).round();
+    if let (Some((here, overall)), Some(top)) = (f.concentration, f.values.first()) {
+        let how = if here >= 0.9995 { "all".to_string() } else { format!("{}%", percent(here).min(99.0)) };
+        return format!("{how} from {name}{} ({}% of all events)", show(&top.text), percent(overall));
+    }
+    if let Some((min, max)) = f.range.filter(|_| f.trend.is_some() || !f.complete) {
+        let (min, max) = (show_number(min), show_number(max));
+        let mut s = if min == max { format!("{name}{min}{}", f.unit) } else { format!("{name}{min}..{max}{}", f.unit) };
+        if let Some((a, b)) = f.trend {
+            let word = if b > a { "rising" } else { "falling" };
+            let _ = write!(s, " {word} from avg {} to {}", show_number(a), show_number(b));
+        }
+        return s;
+    }
+    if f.complete {
+        let rare = f.values.len() <= 3 && f.range.is_none() && f.values.iter().map(|v| v.count).sum::<u64>() <= 20;
+        let all: Vec<String> = f
+            .values
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let mut s = format!("{}{} x{}", show(&v.text), f.unit, v.count);
+                // When a rare event looked different, say where.
+                if rare && i > 0 {
+                    let _ = write!(s, " (line {}", v.first_line);
+                    if let Some(at) = v.first_seen {
+                        let _ = write!(s, ", {}", time::format(at, false));
+                    }
+                    s.push(')');
+                }
+                s
+            })
+            .collect();
+        if let [only] = &f.values[..] {
+            return format!("{name}{}{}", show(&only.text), f.unit);
+        }
+        return format!("{name}{}", all.join(", "));
+    }
+    let top: Vec<String> = f.values.iter().take(3).map(|v| format!("{}{}", show(&v.text), f.unit)).collect();
+    let listed: u64 = f.values.iter().take(3).map(|v| v.count).sum();
+    let rest = f.more + f.values.iter().map(|v| v.count).sum::<u64>() - listed;
+    format!("{name}mostly {} (other values x{rest})", top.join(", "))
+}
+
+/// Excerpt lines in order. A mark with the line number starts every part.
+fn excerpt_block(excerpt: &[&ExcerptLine], total: u64, md: bool) -> String {
+    let mut block = String::new();
+    let mut next = 0;
+    for l in excerpt {
+        if l.line != next {
+            let _ = writeln!(block, "[line {}]", l.line);
+        }
+        next = l.line + 1;
+        block.push_str(l.text.trim_end());
+        block.push('\n');
+    }
+    let title = format!("Output around failures, {} of {total} lines", excerpt.len());
+    if md {
+        format!("\n## {title}\n{}", fenced(&block))
+    } else {
+        let mut s = format!("\n{title}:\n");
+        block.lines().for_each(|l| {
+            let _ = writeln!(s, "    {l}");
+        });
+        s
+    }
+}
+
+/// A single short event without a stack. One line can show all of it.
 fn fits_one_line(t: &TemplateReport) -> bool {
-    t.level >= Level::Warn
-        && t.count + t.baseline_count == 1
-        && t.stack.is_empty()
-        && t.fields.is_empty()
-        && t.sample.len() <= 240
+    t.count + t.baseline_count == 1 && t.stack.is_empty() && t.fields.is_empty() && t.sample.len() <= 240
 }
 
 fn longest_run(s: &str, c: char) -> usize {

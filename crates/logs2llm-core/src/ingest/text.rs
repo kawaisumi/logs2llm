@@ -12,27 +12,33 @@ pub struct Header<'a> {
     pub msg: usize,
     /// Set for web server access logs: method, path and status.
     pub access: Option<(&'a [u8], &'a [u8], &'a [u8])>,
+    /// Host name of a syslog line.
+    pub host: Option<&'a [u8]>,
 }
+
+/// A place in front of a line: ("pod", name).
+pub type Origin<'a> = Option<(&'static str, &'a [u8])>;
 
 /// Drops what container tools put in front of every line: `api-1  | ` from
 /// docker compose, `[pod/name/container] ` from `kubectl logs --prefix`.
-pub fn strip_container_prefix(line: &[u8]) -> &[u8] {
+pub fn strip_container_prefix(line: &[u8]) -> (&[u8], Origin<'_>) {
     if line.starts_with(b"[pod/") {
         if let Some(p) = memchr::memchr(b']', line) {
             let rest = &line[p + 1..];
-            return rest.strip_prefix(b" ").unwrap_or(rest);
+            let pod = line[5..p].split(|&b| b == b'/').next();
+            return (rest.strip_prefix(b" ").unwrap_or(rest), pod.map(|n| ("pod", n)));
         }
     }
     if !line.first().is_some_and(u8::is_ascii_alphanumeric) {
-        return line;
+        return (line, None);
     }
     let name =
         line.iter().take(64).position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))).unwrap_or(0);
     let pad = line[name..].iter().take_while(|&&b| b == b' ').count();
     if name > 0 && pad > 0 && line[name + pad..].starts_with(b"| ") {
-        return &line[name + pad + 2..];
+        return (&line[name + pad + 2..], Some(("container", &line[..name])));
     }
-    line
+    (line, None)
 }
 
 fn word_len(s: &[u8]) -> usize {
@@ -48,7 +54,60 @@ fn logfmt_key(s: &[u8]) -> usize {
     KEYS.iter().find(|k| s.starts_with(k)).map_or(0, |k| k.len())
 }
 
+/// Level markers of tools that do not write a plain level word.
+const MARKERS: &[(&str, Level)] = &[
+    ("##[error]", Level::Error),
+    ("##[warning]", Level::Warn),
+    ("::error", Level::Error),
+    ("::warning", Level::Warn),
+    ("npm error", Level::Error),
+    ("npm ERR!", Level::Error),
+    ("npm warn", Level::Warn),
+    ("npm WARN", Level::Warn),
+];
+/// Level words in other languages, as they appear in brackets or before a space.
+const NATIVE: &[(&str, Level)] = &[
+    ("致命", Level::Fatal),
+    ("嚴重", Level::Fatal),
+    ("严重", Level::Fatal),
+    ("치명", Level::Fatal),
+    ("錯誤", Level::Error),
+    ("错误", Level::Error),
+    ("異常", Level::Error),
+    ("异常", Level::Error),
+    ("エラー", Level::Error),
+    ("오류", Level::Error),
+    ("에러", Level::Error),
+    ("警告", Level::Warn),
+    ("경고", Level::Warn),
+    ("資訊", Level::Info),
+    ("信息", Level::Info),
+    ("訊息", Level::Info),
+    ("情報", Level::Info),
+    ("정보", Level::Info),
+    ("除錯", Level::Debug),
+    ("偵錯", Level::Debug),
+    ("調試", Level::Debug),
+    ("调试", Level::Debug),
+    ("デバッグ", Level::Debug),
+    ("디버그", Level::Debug),
+];
+
+/// Reads a level word in another language. It counts only as a label, in
+/// brackets or in front of a colon or space, never inside a sentence.
+fn native_level(rest: &[u8]) -> Option<(Level, usize)> {
+    if *rest.first()? < 0xE0 {
+        return None;
+    }
+    let (word, level) = NATIVE.iter().find(|(w, _)| rest.starts_with(w.as_bytes()))?;
+    let after = &rest[word.len()..];
+    let label = matches!(after.first(), None | Some(b']' | b')' | b':' | b' ' | b'|'))
+        || ["：", "】", "］"].iter().any(|p| after.starts_with(p.as_bytes()));
+    label.then_some((*level, word.len()))
+}
+
 pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
+    let mut host = None;
     let mut ts = None;
     let mut level = None;
     let mut msg = 0;
@@ -73,9 +132,17 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
             }
         }
     }
+    if matches!(line.first(), Some(b'#' | b':' | b'n')) {
+        if let Some((_, l)) = MARKERS.iter().find(|(m, _)| line.starts_with(m.as_bytes())) {
+            return Header { ts: None, level: *l, msg: 0, access: None, host: None };
+        }
+    }
     for _ in 0..4 {
         while matches!(line.get(pos), Some(b' ' | b'[' | b'(' | b'\t' | b'|')) {
             pos += 1;
+        }
+        if line[pos..].starts_with("【".as_bytes()) {
+            pos += 3;
         }
         let key = logfmt_key(&line[pos..]);
         pos += key;
@@ -104,10 +171,30 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
                     }
                 }
                 msg = pos;
+                // "Jan  2 03:04:05 web-1 sshd[812]: ..."
+                if rest[0].is_ascii_uppercase() && rest[3] == b' ' {
+                    if let Some(n) = syslog_host(&line[pos..]) {
+                        host = Some(line[pos..pos + n].trim_ascii());
+                        pos += n;
+                        msg = pos;
+                    }
+                }
                 continue;
             }
         }
         if level.is_none() {
+            if let Some((l, n)) = native_level(rest) {
+                level = Some(l);
+                pos += n;
+                for close in ["】", "］", "："] {
+                    if line[pos..].starts_with(close.as_bytes()) {
+                        pos += 3;
+                    }
+                }
+                pos += closers(&line[pos..]);
+                msg = pos;
+                continue;
+            }
             let n = word_len(rest);
             let bracketed = pos > 0 && matches!(line[pos - 1], b'[' | b'(' | b'=' | b'"');
             let after_ok = !matches!(rest.get(n), Some(b) if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'('| b'-' | b'='));
@@ -140,7 +227,73 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     while matches!(line.get(msg), Some(b' ' | b'\t')) {
         msg += 1;
     }
-    Header { ts, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access }
+    Header { ts, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
+}
+
+/// Length of ` host ` when a program name such as `sshd[812]:` follows it.
+fn syslog_host(s: &[u8]) -> Option<usize> {
+    let s1 = s.strip_prefix(b" ")?;
+    let host = s1.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_')).count();
+    let rest = s1[host..].strip_prefix(b" ")?;
+    let tag = rest.iter().take(64).take_while(|&&b| b > b' ').count();
+    (host > 0 && tag > 1 && rest[tag - 1] == b':').then_some(host + 2)
+}
+
+/// Details behind the status of an access log entry: `rt=0.005`,
+/// `ua="10.0.3.17:8080"`, or an upstream address without a name.
+pub fn access_fields<'a>(line: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
+    let client = line.iter().take_while(|&&b| b > b' ').count();
+    if address(&line[..client]) {
+        f(b"client", &line[..client]);
+    }
+    let Some(http) = memmem::find(&line[..line.len().min(4096)], b" HTTP/") else {
+        return;
+    };
+    let mut i = http + 6;
+    let mut found = 0;
+    while i < line.len() && found < 8 {
+        while matches!(line.get(i), Some(b' ')) {
+            i += 1;
+        }
+        let start = i;
+        let mut eq = None;
+        while let Some(&b) = line.get(i) {
+            match b {
+                b' ' => break,
+                // The first quote closes the request line.
+                b'"' if found > 0 || start > http + 6 => match memchr::memchr(b'"', &line[i + 1..]) {
+                    Some(p) => i += p + 1,
+                    None => return,
+                },
+                b'=' if eq.is_none() => eq = Some(i),
+                _ => {}
+            }
+            i += 1;
+        }
+        let token = &line[start..i];
+        match eq {
+            Some(e)
+                if e > start && e + 1 < i && line[start..e].iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_') =>
+            {
+                f(&line[start..e], &line[e + 1..i]);
+                found += 1;
+            }
+            _ => {
+                let bare = token.strip_prefix(b"\"").and_then(|t| t.strip_suffix(b"\"")).unwrap_or(token);
+                if bare.contains(&b':') && address(bare) {
+                    f(b"upstream", bare);
+                    found += 1;
+                }
+            }
+        }
+    }
+}
+
+/// `10.0.0.1` or `10.0.0.1:8080`
+fn address(s: &[u8]) -> bool {
+    (7..=21).contains(&s.len())
+        && s.iter().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b':'))
+        && s.iter().filter(|b| **b == b'.').count() == 3
 }
 
 fn closers(s: &[u8]) -> usize {
@@ -186,7 +339,10 @@ fn infer(msg: &[u8]) -> Level {
         // "0 errors", "no error": a clean summary is not a problem.
         let negated = s[..i].ends_with(b"0 ") && !s[..i].ends_with(b"00 ")
             || s[..i].ends_with(b"no ")
-            || s[..i].ends_with(b"without ");
+            || s[..i].ends_with(b"without ")
+            // "Failures: 0", "failed=0"
+            || matches!(s.get(i + n), Some(b':' | b'='))
+                && matches!(s[i + n + 1..].trim_ascii_start(), [b'0'] | [b'0', b',' | b' ' | b';' | b')', ..]);
         if n >= 4 && !joined && !negated {
             let level = if word.iter().all(u8::is_ascii_uppercase) {
                 Level::from_word(word).filter(|&l| l >= Level::Warn)
@@ -203,7 +359,7 @@ fn infer(msg: &[u8]) -> Level {
                     b'e' if eq(b"error") && (colon || i == 0) => Some(Level::Error),
                     b'e' if eq(b"error") || eq(b"errors") => Some(Level::Warn),
                     b'e' if eq(b"exception") => Some(Level::Error),
-                    b'f' if eq(b"failed") || eq(b"failure") || eq(b"fail") => Some(Level::Error),
+                    b'f' if eq(b"failed") || eq(b"failure") || eq(b"failures") || eq(b"fail") => Some(Level::Error),
                     b'u' if eq(b"uncaught") || eq(b"unhandled") => Some(Level::Error),
                     b's' if eq(b"segfault") => Some(Level::Fatal),
                     b'w' if eq(b"warning") && (colon || i == 0) => Some(Level::Warn),
@@ -274,7 +430,7 @@ mod tests {
         assert_eq!(h("WARN: disk"), (Warn, "disk", false));
         assert_eq!(h(r#"time="2026-01-01T00:00:00Z" level=error msg="x y""#), (Error, r#"msg="x y""#, true));
         assert_eq!(h("E0102 03:04:05.678901       1 a.go:3] oops"), (Error, "1 a.go:3] oops", true));
-        assert_eq!(h("<11>Jan  2 03:04:05 host app: x"), (Error, "host app: x", true));
+        assert_eq!(h("<11>Jan  2 03:04:05 host app: x"), (Error, "app: x", true));
         assert_eq!(h("2026-01-01T00:00:00.1Z stdout F ERROR hey"), (Error, "hey", true));
         assert_eq!(h("INFO-service started"), (Unknown, "INFO-service started", false));
     }
@@ -310,9 +466,52 @@ mod tests {
 
     #[test]
     fn container_prefixes() {
-        assert_eq!(strip_container_prefix(b"api-1  | hello"), b"hello");
-        assert_eq!(strip_container_prefix(b"[pod/a/b] hello"), b"hello");
-        assert_eq!(strip_container_prefix(b"a || b"), b"a || b");
-        assert_eq!(strip_container_prefix("日誌 | x".as_bytes()), "日誌 | x".as_bytes());
+        assert_eq!(strip_container_prefix(b"api-1  | hello"), (&b"hello"[..], Some(("container", &b"api-1"[..]))));
+        assert_eq!(strip_container_prefix(b"[pod/a/b] hello"), (&b"hello"[..], Some(("pod", &b"a"[..]))));
+        for s in ["a || b", "日誌 | x"] {
+            assert_eq!(strip_container_prefix(s.as_bytes()), (s.as_bytes(), None));
+        }
+    }
+
+    #[test]
+    fn tool_and_native_levels() {
+        use Level::*;
+        for (s, level, msg) in [
+            ("npm error code ERESOLVE", Error, "npm error code ERESOLVE"),
+            ("npm WARN deprecated x", Warn, "npm WARN deprecated x"),
+            ("##[error]Process completed with exit code 1.", Error, "##[error]Process completed with exit code 1."),
+            ("::warning file=a.js::unused", Warn, "::warning file=a.js::unused"),
+            ("2026-01-01 00:00:00 [錯誤] 上傳失敗", Error, "上傳失敗"),
+            ("[警告] 延遲", Warn, "延遲"),
+            ("【致命】磁碟已滿", Fatal, "磁碟已滿"),
+            ("信息：启动完成", Info, "启动完成"),
+            ("エラー: 接続失敗", Error, "接続失敗"),
+            ("2026-01-01 00:00:00 오류 연결 실패", Error, "연결 실패"),
+            ("錯誤碼對照表已載入", Unknown, "錯誤碼對照表已載入"),
+            ("Tests run: 2, Failures: 0, Errors: 0", Unknown, "Tests run: 2, Failures: 0, Errors: 0"),
+        ] {
+            let got = h(s);
+            assert_eq!((got.0, got.1), (level, msg), "{s}");
+        }
+    }
+
+    #[test]
+    fn access_details() {
+        let get = |s: &str| {
+            let mut v = vec![];
+            access_fields(s.as_bytes(), |k, x| {
+                v.push(format!("{}={}", String::from_utf8_lossy(k), String::from_utf8_lossy(x)))
+            });
+            v
+        };
+        let front = r#"1.2.3.4 - - [10/Oct/2026:13:55:36 +0000] "GET /a?b=1 HTTP/1.1" 502 12 "-" "Mozilla/5.0 (a=b)""#;
+        assert_eq!(
+            get(&format!("{front} rt=0.5 ua=\"10.0.0.1:80\"")),
+            ["client=1.2.3.4", "rt=0.5", "ua=\"10.0.0.1:80\""]
+        );
+        assert_eq!(
+            get(&format!("{front} 33 0.01 [svc-80] [] 10.1.2.3:8080 12 0.01 502")),
+            ["client=1.2.3.4", "upstream=10.1.2.3:8080"]
+        );
     }
 }

@@ -4,6 +4,7 @@
 //! everything that can reach it passes through [`redact`] first, before any
 //! truncation. When in doubt this module removes too much rather than too little.
 
+use crate::ingest::lines::strip_invisible;
 use std::borrow::Cow;
 
 pub const REDACTED: &[u8] = b"<REDACTED>";
@@ -16,6 +17,9 @@ const SECRET_WORDS: &[&[u8]] = &[
     b"passphrase",
     b"passcode",
     b"pwd",
+    b"pw",
+    b"psw",
+    b"mnemonic",
     b"pass",
     b"secret",
     b"secrets",
@@ -60,6 +64,31 @@ const SECRET_PAIRS: &[(&[u8], &[u8])] = &[
     (b"card", b"number"),
     (b"mfa", b"code"),
     (b"key", b"id"),
+    (b"secret", b"id"),
+    (b"jwt", b"key"),
+    (b"functions", b"key"),
+    (b"function", b"key"),
+    (b"subscription", b"key"),
+    (b"license", b"key"),
+    (b"ssh", b"key"),
+    (b"app", b"key"),
+    (b"client", b"key"),
+    (b"storage", b"key"),
+    (b"consumer", b"key"),
+    (b"hmac", b"key"),
+    (b"aes", b"key"),
+    (b"rsa", b"key"),
+    (b"otp", b"code"),
+    (b"totp", b"code"),
+    (b"pin", b"code"),
+    (b"verification", b"code"),
+    (b"security", b"code"),
+    (b"recovery", b"code"),
+    (b"backup", b"code"),
+    (b"login", b"code"),
+    (b"passcode", b"code"),
+    (b"seed", b"phrase"),
+    (b"recovery", b"phrase"),
 ];
 /// Names written as one word: `dbpassword`, `accesstoken`, `apikey`.
 const SECRET_ENDINGS: &[&[u8]] = &[
@@ -265,15 +294,32 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
     pair || SECRET_WORDS.contains(&&last[..]) || SECRET_ENDINGS.iter().any(|e| last.ends_with(e))
 }
 
-/// Returns `s` without secrets. Borrows when there was nothing to remove.
+/// Returns `s` without secrets and invisible characters. Borrows when there was
+/// nothing to remove.
+///
+/// The invisible characters go first: `pass\u{200B}word=x` has to be read the
+/// way a person reads the report.
 pub fn redact(s: &[u8]) -> Cow<'_, [u8]> {
+    match strip_invisible(s) {
+        Cow::Borrowed(s) => redact_visible(s),
+        Cow::Owned(clean) => {
+            if let Cow::Owned(r) = redact_visible(&clean) {
+                return Cow::Owned(r);
+            }
+            Cow::Owned(clean)
+        }
+    }
+}
+
+fn redact_visible(s: &[u8]) -> Cow<'_, [u8]> {
     let mut out: Vec<u8> = Vec::new();
     let mut copied = 0; // s[..copied] is already in `out`
     let mut i = 0;
+    let mut runs = Runs::default();
     while i < s.len() {
-        let hit = if at_word_start(s, i) { find_at(s, i, copied) } else { None };
+        let hit = if at_word_start(s, i) { find_at(s, i, copied, &mut runs) } else { None };
         match hit {
-            Some((start, end, label)) if end > start => {
+            Some((start, end, label)) if end > start.max(copied) => {
                 out.extend_from_slice(&s[copied..start.max(copied)]);
                 out.extend_from_slice(label);
                 copied = end;
@@ -289,6 +335,77 @@ pub fn redact(s: &[u8]) -> Cow<'_, [u8]> {
     Cow::Owned(out)
 }
 
+/// Ends of runs that were already measured. A run such as `k-k-k-` holds many
+/// word starts, and walking to its end from each would take quadratic time.
+#[derive(Default)]
+struct Runs {
+    /// End of the current run of [`wordy`] bytes.
+    word: usize,
+    /// Whether a long key that ends at `word` is secret. Only its end counts.
+    secret: Option<bool>,
+    /// End of the current URL, and its last `@`.
+    url: usize,
+    at: Option<usize>,
+}
+
+/// Credentials show their nature within this many bytes.
+const LOOK: usize = 64;
+
+/// Redacts one line that is shown as it was written.
+///
+/// A JSON line is also decoded, because escapes such as `\\u0070` or `\\n` can
+/// hide a key or a value from a scan of the raw text.
+pub fn redact_line(line: &[u8]) -> Cow<'_, [u8]> {
+    let s = line.trim_ascii_start();
+    if matches!(s.first(), Some(b'{' | b'[')) && s.contains(&b'\\') || s.first() == Some(&b'"') {
+        if let Ok(mut v) = serde_json::from_slice::<serde_json::Value>(s) {
+            if redact_value(&mut v) {
+                return Cow::Owned(redact(v.to_string().as_bytes()).into_owned());
+            }
+        }
+    }
+    redact(line)
+}
+
+/// Redacts decoded JSON in place. Returns whether anything changed.
+fn redact_value(v: &mut serde_json::Value) -> bool {
+    use serde_json::Value;
+    let clean = |s: &str| match redact(s.as_bytes()) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(o) => Some(String::from_utf8_lossy(&o).into_owned()),
+    };
+    match v {
+        Value::String(s) => match clean(s) {
+            Some(c) => {
+                *s = c;
+                true
+            }
+            None => false,
+        },
+        Value::Array(a) => a.iter_mut().fold(false, |x, v| redact_value(v) | x),
+        Value::Object(o) => {
+            let mut changed = false;
+            for (k, v) in o.iter_mut() {
+                if is_secret_key(k.as_bytes()) && !matches!(v, Value::Null | Value::Bool(_)) {
+                    *v = Value::String("<REDACTED>".into());
+                    changed = true;
+                } else {
+                    changed |= redact_value(v);
+                }
+            }
+            let bad: Vec<String> = o.keys().filter(|k| clean(k).is_some()).cloned().collect();
+            for k in bad {
+                if let (Some(c), Some(v)) = (clean(&k), o.remove(&k)) {
+                    o.insert(c, v);
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
 /// Bytes that make up keys and most credentials.
 fn wordy(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')
@@ -296,7 +413,8 @@ fn wordy(b: u8) -> bool {
 
 fn at_word_start(s: &[u8], i: usize) -> bool {
     match s[i] {
-        b'-' => s[i..].starts_with(b"-----") || i > 0 && s[i - 1] == b' ',
+        b'-' => s[i..].starts_with(b"-----") || i > 0 && matches!(s[i - 1], b' ' | b'"' | b'\''),
+        b'%' => s[i..].starts_with(b"%40"),
         b':' => s[i..].starts_with(b"://"),
         b'@' => true,
         0x80.. => s[i] >= 0xC0,
@@ -306,7 +424,7 @@ fn at_word_start(s: &[u8], i: usize) -> bool {
 
 type Hit = (usize, usize, &'static [u8]);
 
-fn find_at(s: &[u8], i: usize, copied: usize) -> Option<Hit> {
+fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     match s[i] {
         b'-' if s[i..].starts_with(b"-----") => return pem(s, i),
         b'-' => return command_flag(s, i).map(|(a, b)| (a, b, REDACTED)),
@@ -314,8 +432,9 @@ fn find_at(s: &[u8], i: usize, copied: usize) -> Option<Hit> {
             let key = NATIVE_KEYS.iter().find(|k| s[i..].starts_with(k.as_bytes()))?;
             return value_after(s, i, i + key.len(), key.as_bytes()).map(|(a, b)| (a, b, REDACTED));
         }
-        b':' => return url_credentials(s, i),
-        b'@' => return email(s, i, copied),
+        b':' => return url_credentials(s, i, runs),
+        b'@' => return dsn(s, i).or_else(|| email(s, i, 1, copied)),
+        b'%' => return email(s, i, 3, copied),
         _ => {}
     }
     if let Some(end) = known_prefix(s, i).or_else(|| bot_token(s, i)) {
@@ -326,7 +445,7 @@ fn find_at(s: &[u8], i: usize, copied: usize) -> Option<Hit> {
     }
     // Keys are examined once, from their first character.
     if i == 0 || !wordy(s[i - 1]) || s[i - 1] == b'-' && (i == 1 || !wordy(s[i - 2]) || s[i - 2] == b'-') {
-        if let Some((start, end)) = keyed_value(s, i) {
+        if let Some((start, end)) = keyed_value(s, i, runs) {
             return Some((start, end, REDACTED));
         }
     }
@@ -342,10 +461,11 @@ fn known_prefix(s: &[u8], i: usize) -> Option<usize> {
     let rest = &s[i..];
     PREFIXES.iter().find_map(|&(p, min)| {
         let tail = rest.strip_prefix(p)?;
-        let n = tail.iter().take_while(|&&b| wordy(b) || matches!(b, b'=' | b'/' | b'+')).count();
+        let run = |b: &u8| wordy(*b) || matches!(b, b'=' | b'/' | b'+');
+        let n = tail.iter().take(LOOK).take_while(|b| run(b)).count();
         // "sk-" and "key-" also start ordinary hyphenated words.
         let random = tail[..n].iter().any(u8::is_ascii_digit) || tail[..n].iter().any(u8::is_ascii_uppercase);
-        (n >= min && random).then_some(i + p.len() + n)
+        (n >= min && random).then(|| i + p.len() + tail.iter().take_while(|b| run(b)).count())
     })
 }
 
@@ -378,33 +498,58 @@ fn ends_value(b: u8) -> bool {
     b <= b' ' || matches!(b, b'"' | b'\'' | b',' | b';' | b'&' | b')' | b'}' | b']' | b'>' | b'<' | b'`' | b'\\')
 }
 
-/// Passwords given to common commands: `mysql -pX`, `sshpass -p X`, `curl -u name:X`.
+/// Passwords given to common commands: `mysql -pX`, `sshpass -p X`, `curl -u name:X`,
+/// also as a list of arguments: `['curl', '-u', 'name:X']`.
 fn command_flag(s: &[u8], i: usize) -> Option<(usize, usize)> {
     let rest = &s[i..];
     let before = &s[i.saturating_sub(200)..i];
     let ran = |name: &[u8]| memchr::memmem::find(before, name).is_some();
-    let word = |at: usize| (at, at + s[at..].iter().take_while(|&&b| b > b' ' && b != b'"').count());
-    for flag in [&b"-u "[..], b"--user "] {
-        if rest.starts_with(flag) {
-            let (a, b) = word(i + flag.len());
+    let word = |at: usize| (at, at + s[at..].iter().take_while(|&&b| b > b' ' && b != b'"' && b != b'\'').count());
+    for flag in [&b"-u"[..], b"--user", b"--proxy-user", b"-U"] {
+        if let Some((a, b)) = rest.strip_prefix(flag).and_then(|_| argument(s, i + flag.len())).map(word) {
             let colon = memchr::memchr(b':', &s[a..b])?;
             return (a + colon + 1 < b).then_some((a, b));
         }
     }
-    if !rest.starts_with(b"-p") {
+    let spaced = argument(s, i + 2);
+    let password = rest.starts_with(b"-p")
+        && (ran(b"sshpass")
+            || spaced.is_none() && (ran(b"mysql") || ran(b"mariadb"))
+            || spaced.is_some() && ran(b"login"))
+        || rest.starts_with(b"-a") && spaced.is_some() && ran(b"redis-cli");
+    if !password {
         return None;
     }
-    let spaced = rest.get(2) == Some(&b' ');
-    if ran(b"sshpass") || !spaced && (ran(b"mysql") || ran(b"mariadb")) {
-        let (a, b) = word(i + 2 + usize::from(spaced));
-        return (b > a).then_some((a, b));
+    let (a, b) = word(spaced.unwrap_or(i + 2));
+    (b > a).then_some((a, b))
+}
+
+/// Start of the argument after a command line flag that ends at `at`:
+/// `--user x`, `--user=x`, `'--user', 'x'`.
+fn argument(s: &[u8], at: usize) -> Option<usize> {
+    let quote = |j: usize| matches!(s.get(j), Some(b'"' | b'\''));
+    match s.get(at)? {
+        b' ' | b'=' => Some(at + 1 + usize::from(quote(at + 1))),
+        b'"' | b'\'' if s.get(at + 1) == Some(&b',') => {
+            let j = at + 2 + s[at + 2..].iter().take(4).take_while(|b| **b == b' ').count();
+            quote(j).then_some(j + 1)
+        }
+        _ => None,
     }
-    None
 }
 
 /// `password=x`, `"api_key": "x"`, `Authorization: Bearer x`, `--token x`.
-fn keyed_value(s: &[u8], i: usize) -> Option<(usize, usize)> {
-    let mut end = i + s[i..].iter().take_while(|&&b| wordy(b)).count();
+fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)> {
+    if runs.word <= i {
+        runs.word = i + s[i..].iter().take_while(|&&b| wordy(b)).count();
+        runs.secret = None;
+    }
+    let mut end = runs.word;
+    let start = i;
+    // "%5Bpassword%5D": the first two characters belong to the encoded bracket.
+    if i > 0 && s[i - 1] == b'%' && end > i + 2 && s[i..i + 2].iter().all(u8::is_ascii_hexdigit) {
+        i += 2;
+    }
     // "-> x" after a key: the arrow is not part of the name.
     while end > i + 1 && s[end - 1] == b'-' {
         end -= 1;
@@ -415,10 +560,27 @@ fn keyed_value(s: &[u8], i: usize) -> Option<(usize, usize)> {
         && !s.get(end + 4).is_some_and(|&b| wordy(b))
     {
         end += 4;
+    } else {
+        // "OTP code is x", "seed phrase: x"
+        for word in [&b" code"[..], b" phrase"] {
+            if s[end..].len() > word.len()
+                && s[end..end + word.len()].eq_ignore_ascii_case(word)
+                && !wordy(s[end + word.len()])
+                && is_secret_key(&s[i.max(end.saturating_sub(96))..end + word.len()])
+            {
+                end += word.len();
+            }
+        }
     }
     let key = &s[i..end];
-    let in_query = i > 0 && matches!(s[i - 1], b'?' | b'&');
-    let secret = is_secret_key(key)
+    let in_query = start > 0 && matches!(s[start - 1], b'?' | b'&');
+    let known =
+        if key.len() > 96 { *runs.secret.get_or_insert_with(|| is_secret_key(key)) } else { is_secret_key(key) };
+    // "\napi_key=x" with an escaped line break: the "n" is not part of the name.
+    let escaped =
+        || start > 0 && s[start - 1] == b'\\' && matches!(s[start], b'n' | b'r' | b't') && is_secret_key(&key[1..]);
+    let secret = known
+        || escaped()
         || in_query && QUERY_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
         || key.eq_ignore_ascii_case(b"IDENTIFIED")
         || key.eq_ignore_ascii_case(b"value") && named_secret(&s[..i]);
@@ -440,6 +602,10 @@ fn named_secret(before: &[u8]) -> bool {
 
 /// Finds the value that follows the key `s[i..key_end]`.
 fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize, usize)> {
+    if s[i.saturating_sub(11)..i].to_ascii_lowercase().ends_with(b"unexpected ") {
+        // A parser error: Unexpected token 'export', unexpected token: '}'
+        return None;
+    }
     let before = i.checked_sub(1).map(|p| s[p]);
     let flag = s[..i].ends_with(b"--");
     let spaces = |j: usize| j + s[j..].iter().take_while(|&&b| b == b' ' || b == b'\t').count();
@@ -448,15 +614,17 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     loop {
         if matches!(s.get(j), Some(b'"' | b'\'' | b'\\' | b']')) {
             j += 1;
-        } else if s[j..].starts_with(b"%22") {
+        } else if [&b"%22"[..], b"%5D", b"%5d", b"%27"].iter().any(|e| s[j..].starts_with(e)) {
             j += 3;
         } else {
             break;
         }
     }
-    if before == Some(b'<') && s.get(j) == Some(&b'>') {
-        let len = memchr::memchr(b'<', &s[j..])? - 1;
-        return (len > 0).then_some((j + 1, j + 1 + len));
+    if let Some(at) = element(s, i, j) {
+        let text = s[at..].strip_prefix(b"<![CDATA[").map_or(at, |_| at + 9);
+        let len = if text > at { memchr::memmem::find(&s[text..], b"]]>") } else { memchr::memchr(b'<', &s[text..]) };
+        let len = len.unwrap_or(s.len() - text);
+        return (len > 0).then_some((text, text + len));
     }
     let after_key = j;
     j = spaces(j);
@@ -465,7 +633,12 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         let line = &s[j..s.len().min(j + 80)];
         j += memchr::memmem::find(line, b": ")?;
     }
-    let mut separated = false;
+    // ['--token', 'x']
+    let listed = if flag && j > key_end { argument(s, j - 1) } else { None };
+    if let Some(at) = listed {
+        j = at - 1;
+    }
+    let mut separated = listed.is_some();
     loop {
         let rest = &s[j..];
         let n = match rest {
@@ -491,17 +664,18 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         let rest = &s[j..];
         if let Some(r) = rest.strip_prefix(b"is ").or(rest.strip_prefix(b"BY ")).or(rest.strip_prefix(b"by ")) {
             j = s.len() - r.len();
-        } else if s[i.saturating_sub(11)..i].to_ascii_lowercase().ends_with(b"unexpected ") {
-            // A parser error: Unexpected token 'export'
-            return None;
         } else {
             // "password 'x'", "password (x)", "api key x7": only if it looks like a value.
             let word = &rest[..rest.iter().take_while(|&&b| !ends_value(b)).count()];
             let quoted = matches!(rest.first(), Some(b'\'' | b'"' | b'(')) && before != Some(b'"');
+            let code =
+                matches!(&key.to_ascii_lowercase()[..], b"otp" | b"pin" | b"totp" | b"passcode" | b"cvv" | b"cvc")
+                    && word.len() >= 3
+                    && word.iter().all(u8::is_ascii_digit);
             let random = word.len() >= 6
                 && word.iter().any(u8::is_ascii_digit)
                 && word.iter().any(|b| !b.is_ascii_digit() && !matches!(b, b'.' | b':' | b'-'));
-            if !quoted && !random {
+            if !quoted && !random && !code {
                 return None;
             }
             j += usize::from(rest.first() == Some(&b'('));
@@ -522,7 +696,27 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     let first = *s.get(j)?;
     let lower = key.to_ascii_lowercase();
     let whole_header = lower.ends_with(b"cookie") || lower.ends_with(b"cookies") || lower.ends_with(b"authorization");
-    let line_end = memchr::memchr(b'\n', &s[j..]).map_or(s.len(), |p| j + p);
+    if s[j..].starts_with(b"<REDACTED") {
+        return None;
+    }
+    // Looked up only when needed: from every key it would take quadratic time.
+    let line_end = || memchr::memchr(b'\n', &s[j..]).map_or(s.len(), |p| j + p);
+    // The value is the indented block below: "password: |".
+    if quote.is_none() && matches!(first, b'|' | b'>') && s[j..s.len().min(j + 4)].contains(&b'\n') {
+        let indent = |at: usize| s[at..].iter().take_while(|b| **b == b' ').count();
+        let key_line = memchr::memrchr(b'\n', &s[..i]).map_or(0, |p| p + 1);
+        let line_end = line_end();
+        let mut end = line_end;
+        while end < s.len() && indent(end + 1) > indent(key_line) {
+            end = memchr::memchr(b'\n', &s[end + 1..]).map_or(s.len(), |p| end + 1 + p);
+        }
+        return (end > line_end + 1).then_some((line_end + 1, end));
+    }
+    // Several words: "passphrase: correct horse", "password: the x".
+    let phrase = [&b"passphrase"[..], b"mnemonic", b"phrase"].iter().any(|k| lower.ends_with(k))
+        || separated
+            && s[j..].starts_with(b"the ")
+            && [&b"pass"[..], b"pwd", b"pw"].iter().any(|k| lower.starts_with(k));
     let end = if let Some((q, escapes)) = quote {
         closing_quote(s, j, q, escapes)
     } else if matches!(first, b'[' | b'{') {
@@ -534,8 +728,11 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             Some(q @ (b'"' | b'\'')) => {
                 closing_quote(s, j, q, s[..i - 1].iter().rev().take_while(|&&b| b == b'\\').count())
             }
-            _ => line_end,
+            _ => line_end(),
         }
+    } else if phrase && !HARMLESS[..HARMLESS.len() - 1].contains(&&s[j..unquoted_end(s, j)]) {
+        let line_end = line_end();
+        j + s[j..line_end].iter().position(|b| matches!(b, b',' | b';' | b'"' | b'\'' | b'`')).unwrap_or(line_end - j)
     } else {
         let mut end = unquoted_end(s, j);
         // "token: Bearer abc"
@@ -554,6 +751,23 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         return None;
     }
     Some((j, j + value.len()))
+}
+
+/// `<password>x`, `<ns:Password Type="t">x`: where the content starts, if the
+/// key `s[i..]`, followed by `j`, is the name of an XML element.
+fn element(s: &[u8], i: usize, j: usize) -> Option<usize> {
+    let name = s[..i].iter().rev().take(40).take_while(|&&b| wordy(b) || b == b':').count();
+    if i <= name || s[i - name - 1] != b'<' {
+        return None;
+    }
+    match s.get(j)? {
+        b'>' => Some(j + 1),
+        b' ' => {
+            let end = j + s[j..].iter().take(400).position(|&b| b == b'>')?;
+            (s[end - 1] != b'/').then_some(end + 1)
+        }
+        _ => None,
+    }
 }
 
 /// Unquoted values may hold most punctuation. A comma or semicolon ends one
@@ -616,34 +830,56 @@ fn closing_quote(s: &[u8], from: usize, quote: u8, escapes: usize) -> usize {
 }
 
 /// `scheme://user:pass@host`: `i` is at `://`.
-fn url_credentials(s: &[u8], i: usize) -> Option<Hit> {
+fn url_credentials(s: &[u8], i: usize, runs: &mut Runs) -> Option<Hit> {
     let start = i + 3;
-    let len = s[start..].iter().take_while(|&&b| b > b' ' && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`')).count();
-    let run = &s[start..start + len];
-    let slash = run.iter().position(|&b| matches!(b, b'/' | b'?' | b'#')).unwrap_or(len);
+    if runs.url <= start {
+        let inside = |b: &u8| *b > b' ' && !matches!(b, b'"' | b'\'' | b'<' | b'>' | b'`');
+        runs.url = start + s[start..].iter().take_while(|b| inside(b)).count();
+        runs.at = memchr::memrchr(b'@', &s[start..runs.url]).map(|p| start + p);
+    }
+    let run = &s[start..runs.url.max(start)];
+    let slash = run.iter().position(|&b| matches!(b, b'/' | b'?' | b'#')).unwrap_or(run.len());
     // With user:password, the password may hold an unescaped "/" or "@", so look
     // for the last "@" of the whole URL. host:8080/ is a port, not a password.
     let password = memchr::memchr(b':', &run[..slash])
         .is_some_and(|c| slash == c + 1 || !run[c + 1..slash].iter().all(u8::is_ascii_digit));
-    let at = memchr::memrchr(b'@', if password { run } else { &run[..slash] })?;
-    (at > 0).then_some((start, start + at, REDACTED))
+    let at = if password { runs.at } else { memchr::memrchr(b'@', &run[..slash]).map(|p| start + p) };
+    at.filter(|&at| at > start).map(|at| (start, at, REDACTED))
 }
 
-/// `i` is at the `@`. The local part was already passed over, but not yet
-/// written out unless it lies before `copied`.
-fn email(s: &[u8], i: usize, copied: usize) -> Option<Hit> {
+/// Credentials in front of an `@` without a URL scheme: `user:pass@tcp(host)`
+/// of Go's MySQL driver, `jdbc:oracle:thin:user/pass@host`, `sqlplus user/pass@db`.
+fn dsn(s: &[u8], i: usize) -> Option<Hit> {
+    let run = s[..i].iter().rev().take(128).take_while(|&&b| b > b' ' && !matches!(b, b'"' | b'\'' | b'`')).count();
+    let mut start = i - run;
+    let rest = &s[i + 1..];
+    let go = [&b"tcp("[..], b"tcp6(", b"unix(", b"udp("].iter().any(|p| rest.starts_with(p));
+    if let Some(p) = memchr::memmem::rfind(&s[start..i], b":thin:").or(memchr::memmem::rfind(&s[start..i], b":oci:")) {
+        start += p + 5;
+        start += usize::from(s[start] == b':');
+    } else if !(s[..start].ends_with(b"sqlplus ") || go && s[start..i].contains(&b':')) {
+        return None;
+    }
+    (i > start).then_some((start, i, REDACTED))
+}
+
+/// `i` is at the `@`, or at its encoded form of length `sign`. The local part
+/// was already passed over, but not yet written out unless it lies before `copied`.
+fn email(s: &[u8], i: usize, sign: usize, copied: usize) -> Option<Hit> {
     let local = s[copied..i].iter().rev().take(64).take_while(|&&b| wordy(b) || matches!(b, b'+' | b'%')).count();
+    let from = i + sign;
     let domain =
-        s[i + 1..].iter().take(255).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')).count();
-    let host = s[i + 1..i + 1 + domain].strip_suffix(b".").unwrap_or(&s[i + 1..i + 1 + domain]);
+        s[from..].iter().take(255).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')).count();
+    let host = s[from..from + domain].strip_suffix(b".").unwrap_or(&s[from..from + domain]);
     let tld = host.rsplit(|&b| b == b'.').next().unwrap_or(b"");
     let ok = local > 0 && host.contains(&b'.') && tld.len() >= 2 && tld.iter().all(u8::is_ascii_alphabetic);
-    ok.then_some((i - local, i + 1 + host.len(), b"<EMAIL>"))
+    ok.then_some((i - local, from + host.len(), b"<EMAIL>"))
 }
 
 fn pem(s: &[u8], i: usize) -> Option<Hit> {
     let rest = &s[i..];
-    let first_line = memchr::memchr(b'\n', rest).unwrap_or(rest.len()).min(80);
+    let first_line = rest.len().min(80);
+    let first_line = memchr::memchr(b'\n', &rest[..first_line]).unwrap_or(first_line);
     memchr::memmem::find(&rest[..first_line], b"PRIVATE KEY")?;
     if rest.starts_with(b"-----END") {
         // The beginning was cut off: remove everything before it.
@@ -677,7 +913,10 @@ fn card(s: &[u8], i: usize) -> Option<usize> {
             }
             digits[n] = b - b'0';
             n += 1;
-        } else if !(matches!(b, b' ' | b'-') && n % 4 == 0 && s.get(j + 1).is_some_and(u8::is_ascii_digit)) {
+        } else if !(matches!(b, b' ' | b'-')
+            && (n % 4 == 0 || n == 10 && digits[0] == 3) // 4-4-4-4, or 4-6-5 for American Express
+            && s.get(j + 1).is_some_and(u8::is_ascii_digit))
+        {
             break;
         }
         j += 1;
@@ -703,10 +942,8 @@ fn card(s: &[u8], i: usize) -> Option<usize> {
 
 /// A long run that mixes upper case, lower case and digits like random base64.
 fn random_blob(s: &[u8], i: usize) -> Option<usize> {
-    let run = s[i..]
-        .iter()
-        .take_while(|&&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
-        .count();
+    let inside = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-');
+    let run = s[i..].iter().take(LOOK).take_while(|b| inside(b)).count();
     if run < 28 {
         return None;
     }
@@ -724,7 +961,7 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
         changes += usize::from(k > 0 && class(b) != class(r[k - 1]));
     }
     let mixed = count[0] >= 1 && count[1] >= 4 && count[2] >= 4 && changes * 3 >= run;
-    mixed.then_some(i + run)
+    mixed.then(|| i + s[i..].iter().take_while(|b| inside(b)).count())
 }
 
 #[cfg(test)]
@@ -749,6 +986,7 @@ mod tests {
             ("GET /cb?code=xyz&state=1&page=2", "GET /cb?code=<REDACTED>&state=<REDACTED>&page=2"),
             ("the password is hunter2", "the password is <REDACTED>"),
             ("ALTER USER a IDENTIFIED BY 'pw'", "ALTER USER a IDENTIFIED BY '<REDACTED>'"),
+            ("your OTP 482913 is valid", "your OTP <REDACTED> is valid"),
             ("sent Bearer abcdef", "sent Bearer <REDACTED>"),
         ] {
             assert_eq!(r(input), want);
@@ -772,6 +1010,7 @@ mod tests {
             "elapsed 1767225600000 ms",
             "sk-learn-pipeline-failed-to-start",
             "SyntaxError: Unexpected token 'export'",
+            "parse error: unexpected token: '}' in line 3",
             "FATAL: password authentication failed for user \"postgres\"",
             "Invalid token at position 12345 in line 7",
             "csrf token mismatch, cookie parser loaded",
@@ -780,6 +1019,12 @@ mod tests {
             "token_count=5123 passed=12 bypass: on",
             "secret my-app/tls not found in namespace prod",
             "docker run -u 1000 -p 8080:80 app",
+            "npm view pkg@tcp and user:x@y",
+            "host key verification failed",
+            "error code is 500, exit code: 1",
+            "password: invalid",
+            "passphrase: required",
+            "<tokens count=\"3\">12</tokens>",
             "primary key: id, foreign key: order_id",
         ] {
             assert_eq!(r(s), s);

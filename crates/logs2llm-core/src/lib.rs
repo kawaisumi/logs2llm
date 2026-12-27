@@ -22,13 +22,22 @@ pub mod ranker;
 pub mod redact;
 pub mod render;
 
+mod console;
 mod engine;
 mod level;
+mod slots;
 mod stack;
 mod timeline;
 
 pub use budget::{HeuristicCounter, TokenCounter};
+pub use console::ExcerptLine;
 pub use diff::Change;
-pub use engine::{Analyzer, Config, Report, Side, TemplateReport};
+pub use engine::{Analyzer, Config, FieldReport, FieldValue, Report, Side, TemplateReport};
 pub use level::Level;
 pub use render::{render, render_with, Format, RenderOptions};
+
+/// Makes text from outside, such as a file name, safe to print: without
+/// secrets, line breaks, terminal controls and invisible characters.
+pub fn sanitize(s: &str) -> String {
+    engine::display(&String::from_utf8_lossy(&redact::redact(s.as_bytes()))).replace(['\n', '\t'], " ")
+}

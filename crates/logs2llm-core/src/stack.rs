@@ -135,6 +135,13 @@ fn units(body: &str) -> Vec<Unit<'_>> {
     out
 }
 
+/// Whether a single line is a stack frame of a runtime or framework.
+pub fn is_library_frame(line: &str) -> bool {
+    let s = line.trim_start();
+    (s.starts_with("at ") || s.starts_with("File \"") || s.starts_with("... "))
+        && (s.starts_with("... ") || LIBRARY.iter().any(|p| s.contains(p)))
+}
+
 /// Identifies where and why a trace was raised, ignoring numbers and addresses.
 /// Returns 0 when `body` holds no trace.
 pub fn signature(body: &str) -> u64 {

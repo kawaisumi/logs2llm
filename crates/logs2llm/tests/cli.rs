@@ -37,6 +37,34 @@ fn analyze_takes_files_and_formats() {
 }
 
 #[test]
+fn files_need_no_command_and_are_named() {
+    let o = run(&["java.log", "go.log", "--max-tokens", "400", "-q"], "");
+    assert!(o.status.success());
+    let out = text(&o.stdout);
+    assert!(out.contains("java.log:2") && out.contains("go.log:"), "{out}");
+}
+
+#[test]
+fn gzip_is_unpacked_and_other_formats_are_explained() {
+    let dir = std::env::temp_dir().join(format!("logs2llm-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = |n: &str| dir.join(n).to_str().unwrap().to_string();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gz.write_all(b"ERROR packed boom\n").unwrap();
+    let bytes = gz.finish().unwrap();
+    // Two members in one file, as log rotation can leave them.
+    std::fs::write(path("a.log.gz"), [&bytes[..], &bytes].concat()).unwrap();
+    std::fs::write(path("b.zst"), b"\x28\xb5\x2f\xfd1234").unwrap();
+    std::fs::write(path("cut.gz"), &bytes[..bytes.len() - 9]).unwrap();
+    let ok = run(&[&path("a.log.gz"), "-q"], "");
+    assert_eq!(text(&ok.stdout).matches("packed boom").count(), 2);
+    let zst = run(&[&path("b.zst")], "");
+    assert!(text(&zst.stderr).contains("zstd -dc") && zst.status.code() == Some(2));
+    assert_eq!(run(&[&path("cut.gz")], "").status.code(), Some(2));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn diff_reads_two_inputs() {
     let o = run(&["diff", "java.log", "-"], "ERROR brand new\n");
     assert!(o.status.success());

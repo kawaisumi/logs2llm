@@ -3,7 +3,7 @@
 > Command line tool and Rust library that compresses large logs into a short, redacted error report within a token budget, for pasting into an LLM or for use by AI agents.
 
 - Pipe: `some-command 2>&1 | logs2llm --max-tokens 3000`
-- Files: `logs2llm analyze app.log --min-level warn --format json`
+- Files, also gzip: `logs2llm app.log --min-level warn --format json`
 - Compare: `logs2llm diff baseline.log incident.log`
 - Install: `cargo install --git https://github.com/kawaisumi/logs2llm logs2llm`
 
