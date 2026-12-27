@@ -69,6 +69,7 @@ Name the test in the rule. Each rule below came from a real bug.
     to a stack frame. Three rounds of guessing the end from single lines each leaked or hid something.
     Tests: `masking_grid.rs::no_half_secret_hides_the_next_line`, `nothing_hides_the_cause`, `every_layout_in_every_report`.
 19. **A new search is a new way to hang.** A quadratic search came back after it had been fixed, because its slow input was not in
-    the list of slow inputs. Time is therefore checked by its growth, for every notation of the grid in every place. A new place
-    where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`. Scanning back to the start of a line
-    counts as work that grows (see rule 7).
+    the list of slow inputs. Another was missed for five rounds, because only the name `token` was timed. Time is therefore checked
+    by its growth, on one long line, for every notation of the grid in every place and for every kind of name with every end of a
+    value (`kinds`, `ends`). A new place where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`.
+    Scanning back to the start of a line counts as work that grows (see rule 7).

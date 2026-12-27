@@ -108,6 +108,7 @@ const SECRET_ENDINGS: &[&[u8]] = &[
     b"passwd",
     b"pwd",
     b"passphrase",
+    b"mnemonic",
     b"secret",
     b"token",
     b"apikey",
@@ -358,8 +359,9 @@ fn secret_words(words: &[Vec<u8>]) -> bool {
         return false;
     };
     // "myapi_key", "pgaccess_key"
-    let glued =
-        |w: &[u8], a: &[u8]| matches!(a, b"api" | b"access" | b"private" | b"secret" | b"recovery") && w.ends_with(a);
+    let glued = |w: &[u8], a: &[u8]| {
+        matches!(a, b"api" | b"access" | b"private" | b"secret" | b"recovery" | b"seed") && w.ends_with(a)
+    };
     let pair = words.len() > 1 && {
         let w = &words[words.len() - 2][..];
         SECRET_PAIRS.iter().any(|(a, b)| last == b && (w == *a || glued(w, a)))
@@ -1386,10 +1388,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             _ => line_end(),
         }
     } else if phrase && !HARMLESS[..HARMLESS.len() - 1].contains(&&s[j..unquoted_end(s, j)]) {
-        let line_end = line_end();
-        let words = s[j..line_end].iter().position(|b| matches!(b, b',' | b';' | b'"' | b'\'' | b'`'));
+        // Not `line_end`: a line can hold many short phrases.
+        let words = s[j..].iter().take_while(|b| !matches!(b, b'\n' | b',' | b';' | b'"' | b'\'' | b'`')).count();
         // "a,b" is one passphrase.
-        words.map_or(line_end, |n| (j + n).max(unquoted_end(s, j)))
+        (j + words).max(unquoted_end(s, j))
     } else {
         let mut end = unquoted_end(s, j);
         // "token: Bearer abc"
@@ -1650,6 +1652,8 @@ fn test_result(s: &[u8], i: usize, end: usize) -> bool {
 
 /// `|`, `>-` or `|2 # comment` at the end of a line.
 fn opens_block(s: &[u8]) -> bool {
+    // Room for a comment. A line can hold many names.
+    let s = &s[..s.len().min(256)];
     let n = 1 + s[1..].iter().take(2).take_while(|b| matches!(b, b'-' | b'+' | b'1'..=b'9')).count();
     let n = n + s[n..].iter().take_while(|&&b| b == b' ').count();
     matches!(s.get(n), Some(b'\n' | b'#')) && s.contains(&b'\n')
