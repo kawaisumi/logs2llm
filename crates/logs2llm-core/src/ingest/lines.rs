@@ -1,4 +1,5 @@
 use memchr::memchr;
+use std::borrow::Cow;
 use std::io::{self, Read};
 
 const CHUNK: usize = 256 * 1024;
@@ -10,7 +11,8 @@ const LONG_TAIL: usize = 16 * 1024;
 ///
 /// Memory use is bounded by `MAX_LINE` whatever the input looks like. Reading
 /// in chunks rather than through mmap also keeps the file out of our RSS.
-pub fn for_each_line<R: Read>(mut reader: R, mut f: impl FnMut(&[u8])) -> io::Result<u64> {
+pub fn for_each_line<R: Read>(reader: R, mut f: impl FnMut(&[u8])) -> io::Result<u64> {
+    let mut reader = Utf16 { reader, state: State::Start, pending: Vec::new(), ready: Vec::new() };
     let mut buf = vec![0u8; CHUNK];
     let mut len = 0; // valid bytes in buf
     let mut scanned = 0; // bytes already known to hold no newline
@@ -61,6 +63,94 @@ pub fn for_each_line<R: Read>(mut reader: R, mut f: impl FnMut(&[u8])) -> io::Re
     Ok(total)
 }
 
+/// Converts UTF-16, which Windows PowerShell writes, to UTF-8. Read as bytes, it
+/// would hide every key and level behind NULs. Other input passes through.
+struct Utf16<R> {
+    reader: R,
+    state: State,
+    /// Input bytes read but not yet handed out.
+    pending: Vec<u8>,
+    /// Converted text that did not fit the last buffer.
+    ready: Vec<u8>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    Start,
+    Bytes,
+    Little,
+    Big,
+}
+
+impl<R: Read> Read for Utf16<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if self.state == State::Start {
+            // Enough to recognize a file without a byte order mark.
+            let mut b = [0u8; 64];
+            while self.pending.len() < 64 {
+                match self.reader.read(&mut b[..64 - self.pending.len()]) {
+                    Ok(0) => break,
+                    Ok(n) => self.pending.extend_from_slice(&b[..n]),
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let nul = |odd: usize| self.pending.iter().skip(odd).step_by(2).filter(|b| **b == 0).count();
+            let half = self.pending.len() / 2;
+            self.state = match &self.pending[..] {
+                [0xff, 0xfe, ..] => State::Little,
+                [0xfe, 0xff, ..] => State::Big,
+                _ if half >= 4 && nul(1) * 4 >= half * 3 && nul(0) * 8 <= half => State::Little,
+                _ if half >= 4 && nul(0) * 4 >= half * 3 && nul(1) * 8 <= half => State::Big,
+                _ => State::Bytes,
+            };
+        }
+        if self.state == State::Bytes {
+            if self.pending.is_empty() {
+                return self.reader.read(out);
+            }
+            let n = out.len().min(self.pending.len());
+            out[..n].copy_from_slice(&self.pending[..n]);
+            self.pending.drain(..n);
+            return Ok(n);
+        }
+        if !self.ready.is_empty() {
+            let n = out.len().min(self.ready.len());
+            out[..n].copy_from_slice(&self.ready[..n]);
+            self.ready.drain(..n);
+            return Ok(n);
+        }
+        // One unit of UTF-16 needs at most three bytes in UTF-8.
+        let mut utf8 = Vec::new();
+        while utf8.is_empty() {
+            let mut b = [0u8; 8192];
+            let n = self.reader.read(&mut b[..(out.len() / 3 * 2).clamp(2, 8192)])?;
+            self.pending.extend_from_slice(&b[..n]);
+            let mut whole = self.pending.len() / 2 * 2;
+            let unit = |c: &[u8]| match self.state {
+                State::Big => u16::from_be_bytes([c[0], c[1]]),
+                _ => u16::from_le_bytes([c[0], c[1]]),
+            };
+            // Keep the first half of a pair until the second arrives.
+            if n > 0 && whole >= 2 && (0xD800..0xDC00).contains(&unit(&self.pending[whole - 2..])) {
+                whole -= 2;
+            }
+            let units: Vec<u16> = self.pending[..whole].chunks_exact(2).map(unit).collect();
+            for c in char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')) {
+                utf8.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            self.pending.drain(..whole);
+            if n == 0 {
+                break;
+            }
+        }
+        let n = out.len().min(utf8.len());
+        out[..n].copy_from_slice(&utf8[..n]);
+        self.ready.extend_from_slice(&utf8[n..]);
+        Ok(n)
+    }
+}
+
 /// Drops the partial value at the start of the kept tail of an oversized line,
 /// so that the end of a secret cannot appear without the context that marks it.
 fn mend(buf: &mut [u8], end: usize) -> usize {
@@ -75,6 +165,63 @@ fn trim_cr(mut s: &[u8]) -> &[u8] {
         s = rest;
     }
     s
+}
+
+/// Removes escape sequences and characters that a reader cannot see. They could
+/// drive a terminal, or split a key so that it is not recognized as secret.
+pub fn strip_invisible(s: &[u8]) -> Cow<'_, [u8]> {
+    // Nearly every text is clean. This check compiles to vector code.
+    if !s.iter().fold(false, |x, &b| x | !(b' '..0x7f).contains(&b)) {
+        return Cow::Borrowed(s);
+    }
+    let mut ansi = Vec::new();
+    let visible = strip_ansi(s, &mut ansi);
+    let mut out = Vec::new();
+    let mut copied = 0;
+    let mut i = 0;
+    while i < visible.len() {
+        let n = match visible[i] {
+            b'\n' | b'\t' | b' '..=0x7e => 0,
+            0..=0x1f | 0x7f => 1,
+            _ => invisible_char(&visible[i..]),
+        };
+        if n > 0 {
+            out.extend_from_slice(&visible[copied..i]);
+            copied = i + n;
+        }
+        i += n.max(1);
+    }
+    if copied == 0 {
+        return if visible.len() == s.len() { Cow::Borrowed(s) } else { Cow::Owned(visible.to_vec()) };
+    }
+    out.extend_from_slice(&visible[copied..]);
+    Cow::Owned(out)
+}
+
+/// Length of the invisible character at the start of `s`, or 0.
+fn invisible_char(s: &[u8]) -> usize {
+    let n = match s[0] {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => return 0,
+    };
+    let c = s.get(..n).and_then(|c| std::str::from_utf8(c).ok()).and_then(|c| c.chars().next());
+    if c.is_some_and(invisible) {
+        n
+    } else {
+        0
+    }
+}
+
+/// Control characters, direction marks, zero-width characters, fillers,
+/// variation selectors and tags.
+pub fn invisible(c: char) -> bool {
+    c.is_control() && c != '\n' && c != '\t'
+        || matches!(c, '\u{AD}' | '\u{34F}' | '\u{61C}' | '\u{115F}' | '\u{1160}' | '\u{17B4}' | '\u{17B5}'
+            | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+            | '\u{3164}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{FFA0}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}')
 }
 
 /// Removes ANSI escape sequences. Returns `s` itself when it has none.
@@ -153,6 +300,25 @@ mod tests {
         assert!(got[0].len() <= MAX_LINE);
         assert!(got[0].starts_with(b"HEAD") && got[0].ends_with(b"TAIL"));
         assert_eq!(got[1], b"next");
+    }
+
+    #[test]
+    fn utf16_becomes_utf8() {
+        let text = "ERROR café 失敗 😀 x\r\nsecond\n".repeat(3000);
+        for big in [false, true] {
+            for mark in ["\u{FEFF}", ""] {
+                let bytes: Vec<u8> = format!("{mark}{text}")
+                    .encode_utf16()
+                    .flat_map(|u| if big { u.to_be_bytes() } else { u.to_le_bytes() })
+                    .collect();
+                let got = lines(&bytes);
+                assert_eq!(got.len(), 6000);
+                assert!(got[0].ends_with("ERROR café 失敗 😀 x".as_bytes()));
+                assert!(got[2..].chunks(2).all(|l| l[0] == "ERROR café 失敗 😀 x".as_bytes() && l[1] == b"second"));
+            }
+        }
+        assert_eq!(lines(b"\0\0\0\0\0\0\0\0\0a\n")[0].len(), 10);
+        assert_eq!(lines(b"a")[0], b"a");
     }
 
     #[test]

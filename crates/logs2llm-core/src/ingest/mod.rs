@@ -28,6 +28,10 @@ pub struct Event<'a> {
     pub line: u64,
     /// An access log entry that reports a failure: keep its URL apart from others.
     pub exact: bool,
+    /// The pod, container or host that wrote the event, with the kind of place.
+    pub origin: Option<(&'static str, &'a [u8])>,
+    /// Structured details: JSON members as written, or `key=value` pairs.
+    pub fields: &'a [(&'a [u8], &'a [u8])],
 }
 
 /// Cuts the middle out of `s` when it is longer than `max`.

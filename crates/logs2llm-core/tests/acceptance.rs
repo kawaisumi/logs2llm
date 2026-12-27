@@ -353,3 +353,120 @@ fn bursts_are_located() {
     let start = r.time_range.unwrap().0;
     assert!(((at - start) / 60_000 - 42).abs() <= 1);
 }
+
+/// An outage whose cause is an INFO event on one host shortly before it.
+fn outage() -> String {
+    let mut log = String::new();
+    for i in 0..6000 {
+        let t = format!("2026-05-01T10:{:02}:{:02}.{:03}Z", i / 300, i / 5 % 60, i % 5 * 200);
+        let host = ["web-a", "web-b", "web-c"][i % 3];
+        let (level, rest) = match i {
+            1000 | 2000 => ("info", r#""msg":"config reloaded","changed":{}"#.to_string()),
+            2990 => ("info", r#""msg":"config reloaded","changed":{"pool.max":{"from":50,"to":5}}"#.to_string()),
+            3000.. if i % 3 == 0 => {
+                ("error", format!(r#""msg":"pool timeout after {}ms","upstream":"db-2""#, i % 7 + 30))
+            }
+            _ => ("info", format!(r#""msg":"done","upstream":"db-{}","took_ms":{}"#, i % 5, 10 + i / 20)),
+        };
+        let _ = writeln!(log, r#"{{"time":"{t}","level":"{level}","host":"{host}",{rest}}}"#);
+    }
+    log
+}
+
+#[test]
+fn the_change_before_an_outage_is_shown() {
+    let r = analyze(outage().as_bytes());
+    let t = &r.templates[1];
+    assert!(t.before_onset && t.template.contains("config reloaded"), "{t:?}");
+    assert_eq!(r.onset.unwrap().rem_euclid(3_600_000), 600_000);
+    for format in [Format::Markdown, Format::Text, Format::Json] {
+        let out = render(&r, 800, format);
+        assert!(out.contains("pool.max") && out.contains("line 2991"), "{out}");
+    }
+}
+
+#[test]
+fn concentration_and_trends_are_stated() {
+    let out = render(&analyze(outage().as_bytes()), 2000, Format::Text);
+    assert!(out.contains("all from host web-a (33% of all events)"), "{out}");
+    assert!(out.contains("all from upstream db-2"), "{out}");
+    assert!(out.contains("took_ms 10..") && out.contains("rising from avg"), "{out}");
+    // Evenly spread values are no finding.
+    let even =
+        render(&analyze(outage().replace("web-a", "web-b").replace("web-c", "web-b").as_bytes()), 2000, Format::Text);
+    assert!(!even.contains("from host"), "{even}");
+}
+
+#[test]
+fn few_values_are_listed_and_many_become_a_range() {
+    let log: String =
+        (0..90).map(|i| format!("WARN retry {} of 3 for shard s{}, waited {}ms\n", i % 3 + 1, i % 2, i)).collect();
+    let mut r = analyze(log.as_bytes());
+    r.original = None;
+    let out = render(&r, 2000, Format::Text);
+    assert!(out.contains("retry 1 x30, 2 x30, 3 x30"), "{out}");
+    assert!(out.contains("waited 0..89ms"), "{out}");
+}
+
+#[test]
+fn small_logs_are_printed_as_they_are() {
+    let log = "building\n  Compiling a v1\nerror[E0425]: cannot find value `x`\n --> src/a.rs:1:2\n  |\n1 | x\n  | ^ not found\ntoken=abcdef1\n";
+    let r = analyze(log.as_bytes());
+    assert_eq!(render(&r, 1000, Format::Text), log.replace("abcdef1", "<REDACTED>"));
+    assert!(render(&r, 1000, Format::Json).contains("\"templates\""));
+    // A filter asks for a selection.
+    let warn = analyze_with(log.as_bytes(), Config { min_level: Some(Level::Error), ..Config::default() });
+    assert!(!render(&warn, 1000, Format::Text).contains("building"));
+}
+
+/// The explanation of a build failure spans lines that carry no level.
+#[test]
+fn console_output_keeps_failures_whole_and_in_order() {
+    let mut log: String = (0..3000).map(|i| format!("tests/test_a.py::test_{i} PASSED [{:3}%]\n", i / 30)).collect();
+    let failure = "____ test_tax ____\n\n    def test_tax():\n>       assert tax(\"FR\") == 20\n\nE       KeyError: 'FR'\n\ntax.py:8: KeyError\n";
+    log += "=== FAILURES ===\n";
+    log += failure;
+    log += "=== 1 failed, 3000 passed ===\n";
+    for format in [Format::Markdown, Format::Json] {
+        let out = render(&analyze(log.as_bytes()), 700, format);
+        assert!(real_tokens(&out) <= 700);
+        let mut at = 0;
+        for want in
+            ["FAILURES", "test_tax ____", "def test_tax", "assert tax(", "KeyError: 'FR'", "tax.py:8", "1 failed, 3000"]
+        {
+            at += out[at..].find(want).unwrap_or_else(|| panic!("{want} missing or out of order in\n{out}"));
+        }
+    }
+}
+
+#[test]
+fn sections_are_numbered_in_reading_order() {
+    let mut log = String::new();
+    for i in 0..400 {
+        let _ = writeln!(log, "ERROR kind{} {} broke\n\tat a.b{}(c.java:1)", i % 40, "x".repeat(i % 40), i % 40);
+    }
+    let out = render(&analyze(log.as_bytes()), 1500, Format::Markdown);
+    let numbers: Vec<usize> =
+        out.lines().filter_map(|l| l.strip_prefix("### ")?.split('.').next()?.parse().ok()).collect();
+    assert!(numbers.len() > 3);
+    assert!(numbers.iter().copied().eq(1..=numbers.len()), "{numbers:?}");
+}
+
+#[test]
+fn reports_name_the_file_when_there_are_several() {
+    let mut a = Analyzer::new(Config::default());
+    a.feed_named(&b"INFO ok\nERROR first\n"[..], Side::Incident, "a.log").unwrap();
+    a.feed_named(&b"INFO ok\nINFO ok\nERROR second\n"[..], Side::Incident, "b.log").unwrap();
+    let mut r = a.finish();
+    r.original = None;
+    let out = render(&r, 2000, Format::Text);
+    assert!(out.contains("a.log:2") && out.contains("b.log:3"), "{out}");
+}
+
+/// The last event of an input has a time like any other.
+#[test]
+fn a_final_crash_inherits_the_time_of_the_line_before() {
+    let r =
+        analyze(b"2026-05-01 10:00:00 INFO ok\n2026-05-01 10:00:09 INFO ok\npanic: boom\n\ngoroutine 1 [running]:\n");
+    assert!(r.templates.iter().any(|t| t.template.contains("boom") && t.first_seen == r.time_range.map(|x| x.1)));
+}

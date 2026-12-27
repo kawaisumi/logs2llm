@@ -46,7 +46,10 @@ pub fn estimate(text: &str) -> usize {
                         i += 1;
                     }
                     let n = i - start;
-                    cost += rare_pairs(&b[start..i]) * 70;
+                    cost += match rare_pairs(&b[start..i]) {
+                        rare @ 0..=1 => rare * 70,
+                        rare => rare * 88,
+                    };
                     let glued = start > 0 && b[start - 1] != b' ';
                     cost += 100 + n.saturating_sub(7) * 11 + if glued { 8 } else { 0 };
                 }
@@ -78,7 +81,7 @@ pub fn estimate(text: &str) -> usize {
                 cost += match c as u32 {
                     0x80..=0x24F => 100,
                     0x2010..=0x2027 => 100,
-                    0x3000..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFFEF => 145,
+                    0x3000..=0x9FFF | 0xAC00..=0xD7A3 | 0xFF00..=0xFFEF => 160,
                     0x250..=0x5FF => 45,
                     0x600..=0x1FFF => 110,
                     _ => 220,
@@ -99,7 +102,8 @@ pub fn estimate(text: &str) -> usize {
             }
         }
     }
-    cost.div_ceil(100)
+    // Raw log lines are denser than prose. Stay on the safe side.
+    (cost + cost / 20).div_ceil(100)
 }
 
 /// Letter pairs (row = first letter, bit = second) that are rare in the
@@ -159,7 +163,8 @@ pub fn plan(
     // 1. Name as many problems as fit into 40%, so that depth never hides breadth.
     for (i, slot) in chosen.iter_mut().enumerate().take(important) {
         let c = cost(i, Detail::Line);
-        if used + c <= budget * 2 / 5 || i == 0 && c <= budget {
+        let share = if i < 3 { budget * 7 / 10 } else { budget * 2 / 5 };
+        if used + c <= share || i == 0 && c <= budget {
             *slot = Some((Detail::Line, c));
             used += c;
         } else if used > budget / 3 {
@@ -202,6 +207,13 @@ pub fn plan(
     for i in 0..important + noise {
         if chosen[i].is_none() {
             upgrade(&mut chosen, &mut used, i, &[Detail::Line], budget);
+        }
+    }
+    // 5. An unused budget helps nobody: show complete background events, the
+    // most unusual first.
+    for i in important..important + noise {
+        if chosen[i].is_some() {
+            upgrade(&mut chosen, &mut used, i, &[Detail::Key], budget);
         }
     }
     chosen.iter().enumerate().filter_map(|(i, c)| c.map(|(d, _)| (i, d))).collect()

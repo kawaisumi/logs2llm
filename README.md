@@ -1,34 +1,40 @@
 # logs2llm: compress logs for LLMs, within a token budget
 
 **logs2llm turns a huge log into a short error report that you can paste into Claude, ChatGPT, Cursor or any
-other AI.** It groups repeated lines into templates, folds stack traces, puts rare and bursting errors first,
-hides secrets, and never prints more tokens than you allow. One binary, no network access, 100 MB in about 0.3 s.
+other AI.** It groups repeated lines into templates, folds stack traces, puts errors and what changed just before them
+first, hides secrets, and stays within the number of tokens you allow. One binary, no network access, 100 MB in under
+half a second.
 
 ```sh
 kubectl logs deploy/api --since=1h | logs2llm --max-tokens 3000 | pbcopy
 ```
 
-An actual report for a 100 MB log of 691,164 lines, shortened here:
+Have a log from before the incident? `diff` shows only what is new or surging:
+
+```sh
+logs2llm diff before.log during.log --max-tokens 1000
+```
+
+An actual report for 48,611 lines of JSON, shortened here. The cause is an INFO event that occurred 9 times:
 
 ````text
-# Log digest: mixed-100mb.log
-691164 lines, 570798 events, 35 templates | ERROR 12391 | WARN 4536 | INFO 553871
+# Log digest: checkout.ndjson
+48611 lines, 48611 events, 5 templates | ERROR 2714 | WARN 888 | INFO 45009
+Errors began or jumped around 2026-12-21 10:14:07.
 ...
-### 2. ERROR x1434 | line 464 | 2026-05-01 00:00:03 to 01:30:20
-Template: [worker-<NUM>] com.shop.InventoryClient - batch <NUM> failed
+### 1. ERROR x2163 | line 21777 | 2026-12-21 10:14:07 to 10:30:04
+Template: `request failed: TimeoutError: timeout exceeded when trying to connect status=500`
+Values: `...; route /orders/:id x1085, /checkout x1078`
 ```
-[worker-11] com.shop.InventoryClient - batch 633125 failed
-java.lang.IllegalStateException: could not process batch
-    at com.shop.InventoryClient.step0(InventoryClient.java:10)
-    at com.shop.InventoryClient.step1(InventoryClient.java:17)
-    ... 10 frames
-Caused by: java.net.SocketTimeoutException: Read timed out
-    at java.net.SocketInputStream.read(SocketInputStream.java:210)
-    ... 12 more
+Error: timeout exceeded when trying to connect
+    at /app/node_modules/pg-pool/index.js:45:11
+    at async getOrder (/app/src/orders/repo.js:31:18)
 ```
-## Other templates
-- [ERROR x113] GET /api/orders/<NUM> -> 502
-- [INFO x37373] retrying upstream call
+
+...
+### 3. INFO x9 | line 166 | 2026-12-21 10:00:07 to 10:25:07 | just before errors began
+Template: `config reloaded`
+Values: `...; changed {} x6, {"db.pool.max": {"from": 50, "to": 5}} x3 (line 21638, 10:14:01); ...`
 ````
 
 ## Install
@@ -42,12 +48,18 @@ cargo install --git https://github.com/kawaisumi/logs2llm logs2llm
 ## Use
 
 ```sh
-# Summarize files as Markdown, plain text or JSON
-logs2llm analyze ./prod.log --max-tokens 4000 > triage.md
-logs2llm analyze ./app.ndjson --min-level warn --format json
+# One or more files, plain or gzip. Several files are named in the report.
+logs2llm app.log
+logs2llm api.log.2.gz api.log.1 api.log --max-tokens 4000 > triage.md
 
-# Show only what is new or surging compared with a healthy log
+# Standard input
+npm test 2>&1 | logs2llm
+
+# Only what is new or surging compared with a healthy log
 logs2llm diff baseline.log incident.log --max-tokens 3000
+
+# JSON for scripts, warnings and errors only
+logs2llm app.ndjson --min-level warn --format json
 ```
 
 | Option | Meaning | Default |
@@ -61,10 +73,23 @@ logs2llm diff baseline.log incident.log --max-tokens 3000
 
 Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands for standard input.
 
+## What the report shows
+
+- **A log that fits the limit** is printed as it is, with secrets hidden. Everything below is for larger ones. JSON output,
+  `diff` and `--min-level` always summarize.
+- **Errors first**, each with its count, first line, time span, one complete example and the folded stack trace.
+- **What happened just before.** Rare events right before errors began are ranked next to the errors, whatever their level.
+- **Where.** `all from pod cart-x2x7k (26% of all events)` appears when one pod, host or upstream stands out.
+- **Values.** A few distinct values are listed with counts. Numbers become a range, with a trend when they grew or fell:
+  `took 20..2419ms rising from avg 29.3 to 1776`.
+- **Build and test output** is not cut into templates. The lines around each failure stay together and in order.
+
 ## What it understands
 
 - **Formats, detected per line:** plain application logs, NDJSON (pino, bunyan, zap, logrus, Serilog, ECS and similar),
-  Nginx and Apache access logs, syslog, logfmt, klog, and the wrappers added by Docker, CRI, `kubectl` and GitHub Actions.
+  Nginx and Apache access logs, syslog, logfmt, klog, UTF-16 files from PowerShell, and the wrappers added by Docker, CRI,
+  `kubectl` and GitHub Actions.
+- **Levels:** the usual words and numbers, `npm error`, `##[error]`, and Chinese, Japanese and Korean words such as `错误`.
 - **Stack traces:** Java, Python (with chained exceptions), Node.js, Go panics, Rust panics, .NET, Ruby and PHP. A trace
   stays one event, and the report keeps the exceptions, causes and nearest application frames.
 - **Variables:** timestamps, IP addresses, UUIDs, hashes, numbers, e-mail addresses and URL queries become `<IP>`, `<NUM>`
@@ -82,14 +107,14 @@ addresses, host names and user names. Read a report before you publish it. See [
 
 ## The token limit
 
-The limit is checked against a fast built-in estimate that leans high: for the reports in our test corpus it is 2 to 32%
-above the count of OpenAI's `cl100k_base` and `o200k_base`, and no report exceeded its limit. Other vendors' tokenizers can count more, so leave some room. Library users can pass an exact tokenizer through the
-`TokenCounter` trait.
+The limit is checked against a fast built-in estimate that leans high: for the reports in our test corpus it is 2 to 41%
+above the count of OpenAI's `cl100k_base` and `o200k_base`, and no report exceeded its limit. Other vendors' tokenizers
+can count more, so leave some room. Library users can pass an exact tokenizer through the `TokenCounter` trait.
 
 ## Speed
 
 `scripts/bench.py` generates 100 MB of NDJSON, access logs and stack traces and fails above 1.0 s or 150 MB of memory.
-On a 4-core cloud VM it measures about 0.3 s on one thread, with a 13 MB peak.
+On a 4-core cloud VM it measures 0.4 to 0.5 s on one thread, with a 14 MB peak.
 
 ## How it compares
 

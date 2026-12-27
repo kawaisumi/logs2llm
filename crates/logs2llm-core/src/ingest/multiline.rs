@@ -8,6 +8,10 @@ use std::borrow::Cow;
 /// Bytes of continuation lines kept per event: the start, plus a tail.
 const BODY_HEAD: usize = 12 * 1024;
 const BODY_TAIL: usize = 4 * 1024;
+/// Lines of a private key.
+const MAX_KEY_LINES: usize = 1000;
+/// Longer names are data, not names.
+const MAX_KEY: usize = 96;
 /// Indented lines that may follow an event which is not a stack trace.
 const MAX_PLAIN_CONTINUATION: usize = 50;
 
@@ -33,6 +37,8 @@ enum Trace {
 }
 
 pub struct Grouper {
+    /// Hide secrets before long text is cut.
+    redact: bool,
     active: bool,
     stamped: bool,
     ts: Option<i64>,
@@ -45,15 +51,22 @@ pub struct Grouper {
     trace: Trace,
     blank: bool,
     exact: bool,
+    /// The line of an access log entry, for its details.
+    access: Vec<u8>,
+    origin: Vec<u8>,
+    place: Option<&'static str>,
+    /// Origin of the line being read.
+    now: Vec<u8>,
+    now_place: Option<&'static str>,
     year: i32,
     line_no: u64,
     ansi: Vec<u8>,
-    clip: Vec<u8>,
 }
 
-impl Default for Grouper {
-    fn default() -> Self {
+impl Grouper {
+    pub fn new(redact: bool) -> Self {
         Grouper {
+            redact,
             active: false,
             stamped: false,
             ts: None,
@@ -66,10 +79,14 @@ impl Default for Grouper {
             trace: Trace::None,
             blank: false,
             exact: false,
+            access: Vec::new(),
+            origin: Vec::new(),
+            place: None,
+            now: Vec::new(),
+            now_place: None,
             year: time::NO_YEAR,
             line_no: 0,
             ansi: Vec::new(),
-            clip: Vec::new(),
         }
     }
 }
@@ -79,12 +96,19 @@ impl Grouper {
     pub fn push(&mut self, raw: &[u8], emit: &mut impl FnMut(Event)) {
         self.line_no += 1;
         let mut ansi = std::mem::take(&mut self.ansi);
-        let line = text::strip_container_prefix(lines::strip_ansi(raw, &mut ansi));
+        let (line, origin) = text::strip_container_prefix(lines::strip_ansi(raw, &mut ansi));
+        self.now_place = origin.map(|o| o.0);
+        self.now.clear();
+        self.now.extend_from_slice(origin.map_or(b"", |o| o.1));
+        if self.active && self.now_place.is_some() && self.now != self.origin {
+            // Lines of different containers are interleaved, never continued.
+            self.flush(emit);
+            self.blank = false;
+        }
         let (line, outer) = collector_stamp(line, &mut self.year);
         if !(line.first() == Some(&b'{') && self.push_json(line, emit)) {
-            let mut clip = std::mem::take(&mut self.clip);
-            self.push_text(clip_middle(line, MAX_TEXT, &mut clip), outer, emit);
-            self.clip = clip;
+            let line = shorten(line, self.redact);
+            self.push_text(&line, outer, emit);
         }
         self.ansi = ansi;
     }
@@ -116,7 +140,17 @@ impl Grouper {
         } else {
             self.level
         };
+        let mut fields: [(&[u8], &[u8]); 10] = [(b"", b""); 10];
+        let mut n = 0;
+        text::access_fields(&self.access, |k, v| {
+            if n < fields.len() {
+                fields[n] = (k, v);
+                n += 1;
+            }
+        });
         emit(Event {
+            origin: self.place.map(|p| (p, &self.origin[..])),
+            fields: &fields[..n],
             ts: self.ts,
             level,
             head: &self.head,
@@ -165,7 +199,8 @@ impl Grouper {
             }
         } else if self.active {
             let rest = strip_stamp(line, &mut self.year);
-            if rest.len() < line.len() {
+            // "10:00:01 #1 ERROR x" after an INFO event is no stack frame.
+            if rest.len() < line.len() && (self.level >= Level::Warn || self.level == Level::Unknown) {
                 if let Some(next) = strong_frame(rest) {
                     self.append(rest);
                     self.trace = next;
@@ -184,11 +219,24 @@ impl Grouper {
         self.body_lines = 0;
         self.head.clear();
         self.exact = false;
+        self.access.clear();
+        self.origin.clear();
+        match h.host {
+            Some(host) if self.now_place.is_none() => {
+                self.place = Some("host");
+                self.origin.extend_from_slice(host);
+            }
+            _ => {
+                self.place = self.now_place;
+                self.origin.extend_from_slice(&self.now);
+            }
+        }
         if let Some((method, path, status)) = h.access {
             for part in [method, b" ", path, b" -> ", status] {
                 self.head.extend_from_slice(part);
             }
             self.exact = h.level >= Level::Warn;
+            self.access.extend_from_slice(line);
         } else {
             let msg = &line[h.msg..];
             self.head.extend_from_slice(if msg.is_empty() { line } else { msg });
@@ -203,7 +251,7 @@ impl Grouper {
         let stamped = rest.len() < line.len();
         let indented = matches!(rest[0], b' ' | b'\t');
         let body = rest.trim_ascii_start();
-        if let Some(next) = strong_frame(rest) {
+        if let Some(next) = strong_frame(rest).filter(|_| self.trace != Pem) {
             if blank && self.trace == None {
                 return Option::None;
             }
@@ -234,9 +282,12 @@ impl Grouper {
                 return rest.starts_with(b"Traceback (most recent call last)").then_some(Python);
             }
             // A key block must stay in one piece so that it can be redacted.
+            // Anything else ends it, or one stray marker would swallow the log.
             Pem => {
-                let end = memchr::memmem::find(rest, b"-----END").is_some();
-                return Some(if end { PemDone } else { Pem });
+                if self.body_lines >= MAX_KEY_LINES || !key_line(rest) {
+                    return Option::None;
+                }
+                return Some(if rest.starts_with(b"-----") { PemDone } else { Pem });
             }
             PemDone => return Option::None,
             Go => {
@@ -315,6 +366,8 @@ impl Grouper {
             log: Option<&'a [u8]>,
         }
         let mut f = Fields::default();
+        let mut fields: [(&[u8], &[u8]); 16] = [(b"", b""); 16];
+        let mut n = 0;
         let complete = json::scan_object(line, |k, v| {
             if v == b"null" || v == b"\"\"" {
                 return;
@@ -331,6 +384,12 @@ impl Grouper {
                 b"stack" | b"stack_trace" | b"stacktrace" | b"exc_info" | b"traceback" | b"error.stack_trace"
                 | b"error.stack" | b"stackTrace" | b"exc_text" => f.stack = Some(v),
                 b"status" | b"statusCode" | b"status_code" | b"http_status" => f.status = Some(v),
+                b"pid" | b"v" | b"request_id" | b"requestId" | b"reqId" | b"trace_id" | b"traceId" | b"span_id"
+                | b"spanId" => {}
+                _ if n < fields.len() && v.len() <= 240 && k.len() <= MAX_KEY => {
+                    fields[n] = (k, v);
+                    n += 1;
+                }
                 _ => {}
             }
         });
@@ -348,8 +407,7 @@ impl Grouper {
             for l in inner.strip_suffix(b"\n").unwrap_or(&inner).split(|&b| b == b'\n') {
                 let l = lines::strip_ansi(l, &mut ansi);
                 if !(l.first() == Some(&b'{') && !l.starts_with(b"{\"log\":") && self.push_json(l, emit)) {
-                    let mut clip = Vec::new();
-                    self.push_text(clip_middle(l, MAX_TEXT, &mut clip), ts, emit);
+                    self.push_text(&shorten(l, self.redact), ts, emit);
                 }
             }
             return true;
@@ -445,15 +503,16 @@ impl Grouper {
                 inferred
             }
         });
-        let (mut b1, mut b2) = (Vec::new(), Vec::new());
         emit(Event {
             ts,
             level,
-            head: clip_middle(head, MAX_TEXT, &mut b1),
-            body: clip_middle(&body, MAX_TEXT, &mut b2),
+            head: &shorten(head, self.redact),
+            body: &shorten(&body, self.redact),
             json: Some(line),
             line: self.line_no,
             exact: false,
+            origin: self.now_place.map(|p| (p, &self.now[..])),
+            fields: &fields[..n],
         });
         true
     }
@@ -470,7 +529,7 @@ fn set_msg<'a>(slot: &mut Option<(u8, &'a [u8])>, rank: u8, value: &'a [u8]) {
 /// the CRI format (`<ts> stdout F `), `kubectl logs --timestamps`, GitHub
 /// Actions. The last two are told apart from an application's own timestamp by
 /// their sub-microsecond digits.
-fn collector_stamp<'a>(line: &'a [u8], year: &mut i32) -> (&'a [u8], Option<i64>) {
+pub(crate) fn collector_stamp<'a>(line: &'a [u8], year: &mut i32) -> (&'a [u8], Option<i64>) {
     if line.len() < 21 || line[10] != b'T' || !line[0].is_ascii_digit() {
         return (line, None);
     }
@@ -554,9 +613,38 @@ fn go_line(s: &[u8]) -> bool {
             && memchr::memchr(b' ', &s[..memchr::memchr(b'(', s).unwrap_or(0)]).is_none()
 }
 
+/// Whether a PEM block starts in this line and does not end in it.
+pub(crate) fn opens_key(s: &[u8]) -> bool {
+    let Some(p) = memchr::memmem::rfind(s, b"-----BEGIN ") else {
+        return false;
+    };
+    let label = &s[p + 11..];
+    let n = label.iter().take(64).take_while(|&&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ').count();
+    label[n..].starts_with(b"-----") && memchr::memmem::find(label, b"-----END").is_none()
+}
+
+/// A line inside a PEM block, or its end: base64, or a header like `DEK-Info: …`.
+pub(crate) fn key_line(s: &[u8]) -> bool {
+    let s = s.trim_ascii();
+    s.starts_with(b"-----END ")
+        || [&b"Proc-Type: "[..], b"DEK-Info: ", b"Comment: ", b"Version: "].iter().any(|h| s.starts_with(h))
+        || s.len() <= 200 && s.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+}
+
+/// Cuts long text to a workable size. Secrets go first: the cut could separate
+/// one from the name that gives it away.
+fn shorten(s: &[u8], redact: bool) -> Cow<'_, [u8]> {
+    if s.len() <= MAX_TEXT {
+        return Cow::Borrowed(s);
+    }
+    let clean = if redact { crate::redact::redact_line(s) } else { Cow::Borrowed(s) };
+    let mut buf = Vec::new();
+    Cow::Owned(clip_middle(&clean, MAX_TEXT, &mut buf).to_vec())
+}
+
 fn opens_trace(head: &[u8]) -> Trace {
     let s = head;
-    if memchr::memmem::find(s, b"-----BEGIN ").is_some() && memchr::memmem::find(s, b"-----END").is_none() {
+    if opens_key(s) {
         return Trace::Pem;
     }
     match s.first() {

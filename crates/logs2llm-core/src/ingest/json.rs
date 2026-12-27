@@ -96,6 +96,12 @@ fn value_end(s: &[u8], i: usize) -> Option<usize> {
     }
 }
 
+/// The text between the quotes of a string, as written. Cheap and good enough
+/// to compare values.
+pub fn unquote(raw: &[u8]) -> &[u8] {
+    raw.strip_prefix(b"\"").and_then(|r| r.strip_suffix(b"\"")).unwrap_or(raw)
+}
+
 /// Decodes a raw string value. Other values are returned as written.
 pub fn decode(raw: &[u8]) -> Cow<'_, [u8]> {
     let [b'"', inner @ .., b'"'] = raw else {

@@ -16,11 +16,27 @@ pub struct Token {
     pub variable: bool,
 }
 
+/// Where a value was replaced by a placeholder.
+#[derive(Clone, Copy, Debug)]
+pub struct Var {
+    /// Index of the token, and position among the values of that token.
+    pub token: u16,
+    pub nth: u16,
+    /// Span in the source text.
+    pub start: u32,
+    pub end: u32,
+    /// Offset of the placeholder in the masked text, and its length.
+    pub at: u32,
+    pub len: u32,
+}
+
 /// Reusable output buffers.
 #[derive(Default)]
 pub struct Masked {
     pub text: Vec<u8>,
     pub tokens: Vec<Token>,
+    /// Numbers, addresses and identifiers, but no times or e-mail addresses.
+    pub vars: Vec<Var>,
 }
 
 pub fn hash_bytes(b: &[u8]) -> u64 {
@@ -71,6 +87,7 @@ impl Masked {
     pub fn run(&mut self, s: &[u8]) {
         self.text.clear();
         self.tokens.clear();
+        self.vars.clear();
         let mut i = 0;
         while i < s.len() && self.tokens.len() < MAX_TOKENS {
             if is(s[i], SPACE) {
@@ -140,6 +157,7 @@ impl Masked {
                 continue;
             }
             if let Some((n, name)) = self.special(s, i, end, all, class) {
+                self.keep(start, i, n, name, s);
                 self.text.extend_from_slice(name);
                 *variable = true;
                 i += n;
@@ -155,6 +173,31 @@ impl Masked {
             i = end;
         }
         i
+    }
+
+    /// Notes the value that `name` is about to replace.
+    #[inline]
+    fn keep(&mut self, token_start: usize, i: usize, n: usize, name: &[u8], s: &[u8]) {
+        if matches!(name, b"<TS>" | b"<DATE>" | b"<TIME>" | b"<UUID>") {
+            return;
+        }
+        let token = self.tokens.len() as u16;
+        let mut end = i + n;
+        if name == b"<IP>" && s.get(end) == Some(&b':') {
+            // An address and its port are one value.
+            end += 1 + s[end + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
+        } else if self.text.len() > token_start && self.text.ends_with(b"<IP>:") {
+            return;
+        }
+        let nth = self.vars.last().map_or(0, |v| if v.token == token { v.nth + 1 } else { 0 });
+        self.vars.push(Var {
+            token,
+            nth,
+            start: i as u32,
+            end: end as u32,
+            at: self.text.len() as u32,
+            len: name.len() as u32,
+        });
     }
 
     /// Replaces the local part already written, `alice.b` in `alice.b@x.io`.
@@ -219,8 +262,8 @@ impl Masked {
             return Some((n, b"<NUM>"));
         }
         if class & DIGIT == 0 {
-            // Letters a-f only: a hash if long, otherwise a word like "added".
-            return (all & HEX != 0 && len >= 16).then_some((len, b"<HEX>"));
+            // Letters a-f only: a hash if long, otherwise a word like "defaced".
+            return (all & HEX != 0 && len >= 8).then_some((len, b"<HEX>"));
         }
         if s[i] == b'0' && matches!(s.get(i + 1), Some(b'x' | b'X')) && len > 2 {
             return Some((len, b"<HEX>"));

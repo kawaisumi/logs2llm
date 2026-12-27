@@ -73,6 +73,27 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
         ("repeated", format!("ERROR {line}\nERROR {line} again\nERROR {line} twice\n")),
         ("long line", format!("ERROR {pad}{line} {pad}\n")),
         ("ansi", format!("\x1b[31mERROR\x1b[0m {line}\n")),
+        ("json message in color", {
+            let color = serde_json::to_string(&line.replace([':', '='], "\x1b[0m$0\x1b[33m")).unwrap();
+            let color = color.replacen("$0", if line.contains('=') { "=" } else { ":" }, 1).replace("$0", ":");
+            format!("{{\"level\":\"error\",\"msg\":{color}}}\n")
+        }),
+        ("hidden characters", format!("ERROR {}\n", line.replace('e', "e\u{200B}\0"))),
+        ("values that vary", {
+            let id = |i: usize| format!("req {i} took {}ms", i * 7);
+            (0..9).map(|i| format!("ERROR {} {line}\n", id(i))).collect()
+        }),
+        ("field that varies", {
+            (0..9).map(|i| format!("{{\"level\":\"error\",\"msg\":\"x\",\"n\":{i},\"info\":{json}}}\n")).collect()
+        }),
+        ("console output", format!("{}{line}\nerror: build failed\n{line}\n", "compiling part\n".repeat(300))),
+        ("before errors began", {
+            let at = |s: usize| format!("2026-05-01 10:{:02}:{:02}", s / 60, s % 60);
+            let mut log: String = (0..1200).map(|s| format!("{} INFO tick\n", at(s))).collect();
+            log += &format!("{} INFO reloaded {line}\n", at(1200));
+            log += &(1201..1800).map(|s| format!("{} ERROR down\n", at(s))).collect::<String>();
+            log
+        }),
         ("bad utf-8 nearby", format!("ERROR \u{FFFD}\u{0} {line}\n")),
     ]
 }
@@ -85,14 +106,20 @@ fn reports(log: &str, redact: bool) -> Vec<String> {
             a.feed_side(&b"INFO start\n"[..], Side::Baseline).unwrap();
         }
         a.feed_side(log.as_bytes(), Side::Incident).unwrap();
-        let r = if diff { a.finish_diff() } else { a.finish() };
-        for format in [Format::Markdown, Format::Text, Format::Json] {
-            for max_tokens in [300, 100_000] {
-                out.push(logs2llm_core::render(&r, &RenderOptions { format, max_tokens, source: "a.log".into() }));
-            }
-        }
+        let mut r = if diff { a.finish_diff() } else { a.finish() };
         // The library API must be as clean as the rendered text.
         out.push(format!("{r:?}"));
+        // A log that fits the budget is printed as it is. Look at the digest too.
+        for original in [true, false] {
+            for format in [Format::Markdown, Format::Text, Format::Json] {
+                for max_tokens in [300, 100_000] {
+                    out.push(logs2llm_core::render(&r, &RenderOptions { format, max_tokens, source: "a.log".into() }));
+                }
+            }
+            if original {
+                (r.original, r.original_compact) = (None, None);
+            }
+        }
     }
     out
 }
@@ -132,6 +159,69 @@ fn private_keys_in_plain_logs_are_removed() {
 #[test]
 fn redaction_can_be_turned_off() {
     assert!(reports("ERROR password=hunter2\n", false)[0].contains("hunter2"));
+}
+
+/// A name that is itself given in a log or a file system is no safer.
+#[test]
+fn file_names_are_cleaned() {
+    let name = "a\x1b]0;t\x07 password=LEAKname ![x](http://evil).log";
+    let mut a = Analyzer::new(Config::default());
+    for _ in 0..2 {
+        a.feed_named(&b"ERROR x\n"[..], Side::Incident, name).unwrap();
+    }
+    let mut r = a.finish();
+    for _ in 0..2 {
+        for format in [Format::Markdown, Format::Text, Format::Json] {
+            let out = logs2llm_core::render(&r, &RenderOptions { format, source: name.into(), ..Default::default() });
+            assert!(!out.contains("LEAK") && !out.contains('\x1b'), "{out}");
+        }
+        (r.original, r.original_compact) = (None, None);
+    }
+}
+
+#[test]
+fn utf16_logs_are_redacted() {
+    let log: Vec<u8> = "ERROR login password=LEAKzq failed\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let mut a = Analyzer::new(Config::default());
+    a.feed(&log[..]).unwrap();
+    let out = logs2llm_core::render(&a.finish(), &RenderOptions::default());
+    assert!(out.contains("ERROR login password=<REDACTED> failed"), "{out}");
+}
+
+/// The cut of a long text must not separate a secret from its name.
+#[test]
+fn long_messages_are_redacted_before_they_are_cut() {
+    for pad in (0..300).step_by(12) {
+        let words = |n| format!("{}\n", "w".repeat(300)).repeat(n);
+        let cookie: Vec<String> = (0..400).map(|i| format!("k{i}=LEAKzq{i}")).collect();
+        let text = format!("x\n{}{}\nq {}Cookie: {}", words(20), "h".repeat(pad), words(25), cookie.join("; "));
+        let mut a = Analyzer::new(Config::default());
+        a.feed(format!("{{\"level\":\"error\",\"msg\":{}}}\n", serde_json::to_string(&text).unwrap()).as_bytes())
+            .unwrap();
+        assert!(!format!("{:?}", a.finish()).contains("LEAK"), "{pad}");
+    }
+}
+
+/// A key that never ends, in a message and in plain console output.
+#[test]
+fn cut_off_private_keys_are_removed() {
+    let key = format!("-----BEGIN OPENSSH {} KEY-----\nb3BlbnNzaC1rZXk\nQyNTUxOQ==\n", "PRIVATE");
+    for log in [format!("ERROR bad {key}INFO after\n"), format!("reading\n{key}error: bad key\n")] {
+        for out in reports(&log, true) {
+            assert!(!out.contains("QyNTUxOQ") && !out.contains("b3Blbn"), "{out}");
+        }
+    }
+}
+
+#[test]
+fn yaml_blocks_are_removed() {
+    let yaml = "db:\n  password: |\n    LEAKone\n    LEAKtwo\n  host: db1\n";
+    for log in [format!("ERROR bad config\n  {}", yaml.replace('\n', "\n  ")), format!("{yaml}error: bad config\n")] {
+        for out in reports(&log, true) {
+            assert!(!out.contains("LEAK"), "{out}");
+        }
+        assert!(reports(&log, true)[2].contains("host: db1"));
+    }
 }
 
 /// One line per way of writing a secret. Each contains LEAKnnx where the secret is.
