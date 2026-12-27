@@ -14,6 +14,8 @@ const MAX_KEY_LINES: usize = 1000;
 const MAX_KEY: usize = 96;
 /// Indented lines that may follow an event which is not a stack trace.
 const MAX_PLAIN_CONTINUATION: usize = 50;
+/// As many as the lines that are searched together in small logs.
+const MAX_SECRET_LINES: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Trace {
@@ -64,6 +66,9 @@ pub struct Grouper {
     ansi: Vec<u8>,
     /// The line before, if it was neither a log line of its own nor long.
     before: Vec<u8>,
+    /// Indentation of the line that opened a structure below the name of a secret, and
+    /// how many lines it has so far.
+    secret: Option<(usize, usize)>,
     /// The last line that was only a file name. Linters list findings below it.
     listed: Vec<u8>,
 }
@@ -94,6 +99,7 @@ impl Grouper {
             line_no: 0,
             ansi: Vec::new(),
             before: Vec::new(),
+            secret: None,
             listed: Vec::new(),
         }
     }
@@ -233,12 +239,19 @@ impl Grouper {
         // The common case first: a line that starts like a normal log line.
         let first = line[0];
         let quick = first.is_ascii_digit() && self.trace == Trace::None;
+        if self.active && self.in_secret(line) {
+            self.append(line);
+            return;
+        }
         if self.active && !quick {
             // Collectors may stamp every line of a trace.
             let rest = strip_stamp(line, &mut self.year);
             if let Some(next) = self.continues(line, rest, blank) {
                 self.append(if rest.len() < line.len() { rest } else { line });
                 self.trace = next;
+                if self.redact && next == Trace::None && redact::opens_structure(line) {
+                    self.secret = Some((indent(line), 0));
+                }
                 return;
             }
         } else if self.active {
@@ -298,6 +311,28 @@ impl Grouper {
             self.head.extend_from_slice(msg);
         }
         self.trace = opens_trace(&self.head);
+        self.secret = (self.redact && redact::opens_structure(line)).then(|| (indent(line), 0));
+    }
+
+    /// The members of a structure that belongs to a secret stay with it down to
+    /// its last bracket, also "error: None". Whatever is no member ends it.
+    fn in_secret(&mut self, line: &[u8]) -> bool {
+        let Some((own, lines)) = self.secret.take() else {
+            return false;
+        };
+        let body = line.trim_ascii_start();
+        let deeper = indent(line) > own;
+        if !deeper {
+            return indent(line) == own && matches!(body[0], b')' | b'}' | b']');
+        }
+        let h = text::parse(body, &mut { 2000 });
+        if lines >= MAX_SECRET_LINES || h.ts.is_some() || text::states_level(body) || strong_frame(line).is_some() {
+            return false;
+        }
+        // It can still be an error.
+        self.level = self.level.max(h.level);
+        self.secret = Some((own, lines + 1));
+        true
     }
 
     /// Whether `line` belongs to the current event, and the state after it.
@@ -587,6 +622,10 @@ impl Grouper {
         });
         true
     }
+}
+
+fn indent(line: &[u8]) -> usize {
+    line.iter().take_while(|b| matches!(b, b' ' | b'\t')).count()
 }
 
 /// `/app/src/a.js` or `src/a.vue`, and nothing else.

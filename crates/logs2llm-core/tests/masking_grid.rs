@@ -23,6 +23,15 @@ const NAMES: &[&str] = &[
     "private_key",
     "passphrase",
     "credentials",
+    "API_KEYS",
+    "apiKeys",
+    "access_tokens",
+    "authTokens",
+    "refreshtokens",
+    "private_keys",
+    "recovery_codes",
+    "passphrases",
+    "client_secrets",
 ];
 
 /// Names close to the ones above whose values have to stay.
@@ -51,11 +60,22 @@ const HARMLESS: &[&str] = &[
     "path",
     "rapid_key",
     "passenger",
+    "tokens",
+    "keys",
+    "maxTokens",
+    "prompt_tokens",
+    "completion_tokens",
+    "primary_keys",
+    "foreign_keys",
+    "status_codes",
+    "bypasses",
 ];
 
 /// How a name and a value are written. `K` is the name, `V` the value.
 const STYLES: &[&str] = &[
     "K=V",
+    "K=a,V",
+    "{\"K\":[\"a\",\"V\"]}",
     "K = V",
     "K: V",
     "K:V",
@@ -187,6 +207,13 @@ const LAYOUTS: &[&str] = &[
     "Config {\n    K: Some(\n        Secret(\n            \"V\",\n        ),\n    ),\n    b: 1,\n}",
     "K: Password {\n    inner: \"V\",\n}",
     "K: Password {\n    a: 1,\n    inner: \"V\",\n}",
+    "K: Password {\n    error: None,\n    inner: \"V\",\n}",
+    "K: Password {\n    a: 1\n    inner: \"V\"\n}",
+    "K: Password {\n    last_error: None\n    b: [\n        1\n    ]\n    inner: \"V\"\n}",
+    "K: [\n    \"error: a\",\n    \"V\"\n]",
+    "K: [\n  \"a\",\n  \"V\"\n]",
+    "K: Password {\n    Error: nil,\n    inner: \"V\",\n}",
+    "cfg:\n  K: Password {\n    error: None,\n    inner: \"V\",\n  }",
     "K=\\\n  V",
     "run --K \\\n  V",
     "run \\\n  --K \\\n  V \\\n  --x",
@@ -385,6 +412,7 @@ fn nothing_hides_the_cause() {
     ];
     let java: String = (0..30).map(|i| format!("\tat com.shop.Pay{i}.run(Pay.java:{i})\n")).collect();
     let python = "  File \"/app/pay.py\", line 3, in run\n    charge()\n  File \"/app/pay.py\", line 9, in charge\n";
+    let closed = format!("{java}}}\n");
     let mut hidden = Vec::new();
     for open in OPEN {
         for name in ["token", "bad password"] {
@@ -394,6 +422,10 @@ fn nothing_hides_the_cause() {
                 ("  Error: disk full\n", "disk full"),
                 ("  java.io.IOException: disk full\n", "disk full"),
                 ("  FATAL disk full\n", "disk full"),
+                // A bracket that closes later changes nothing here.
+                ("  FATAL disk full\n}\n", "disk full"),
+                ("  ERROR disk full\n)\n", "disk full"),
+                (&closed, "com.shop.Pay"),
                 ("Caused by: x.DiskException: disk full\n", "disk full"),
             ] {
                 for head in ["ERROR ", "2026-05-01 10:00:01 ERROR java.lang.IllegalStateException: "] {
@@ -408,7 +440,7 @@ fn nothing_hides_the_cause() {
             }
         }
     }
-    fail_on(hidden, OPEN.len() * 24);
+    fail_on(hidden, OPEN.len() * 36);
 }
 
 /// The same through the whole program, with a sample of the names.

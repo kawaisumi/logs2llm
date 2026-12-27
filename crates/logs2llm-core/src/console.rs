@@ -223,11 +223,9 @@ impl Keeper {
         }
         let h = text::parse(line, &mut { time::NO_YEAR });
         let object = line.starts_with(b"{") && line.ends_with(b"}");
-        // An indented "error: x" can belong to a message, "FATAL x" does not.
-        let stated = line.trim_ascii_start().split(|b| !b.is_ascii_alphabetic()).next().unwrap_or_default();
         let level = match line[0] > b' ' {
             true => h.msg > 0 || h.level >= Level::Error,
-            false => [&b"FATAL"[..], b"ERROR", b"CRITICAL", b"PANIC"].contains(&stated),
+            false => text::states_level(line),
         };
         h.ts.is_some() || level || h.access.is_some() || object
     }

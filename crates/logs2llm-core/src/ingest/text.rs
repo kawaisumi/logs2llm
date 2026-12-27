@@ -241,6 +241,12 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     Header { ts, zoned, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
 }
 
+/// An indented "error: x" can belong to a message, "FATAL x" does not.
+pub fn states_level(line: &[u8]) -> bool {
+    let word = line.trim_ascii_start().split(|b| !b.is_ascii_alphabetic()).next().unwrap_or_default();
+    [&b"FATAL"[..], b"ERROR", b"CRITICAL", b"PANIC"].contains(&word)
+}
+
 /// Length of `/MainProcess` in front of a closing bracket.
 fn celery_worker(s: &[u8]) -> usize {
     if s.first() != Some(&b'/') {
