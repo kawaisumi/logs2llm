@@ -586,9 +586,24 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     random_blob(s, i).map(|end| (i, end, REDACTED))
 }
 
+/// First bytes of `PREFIXES`.
+static PREFIX_STARTS: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < PREFIXES.len() {
+        t[PREFIXES[i].0[0] as usize] = true;
+        i += 1;
+    }
+    t
+};
+
 fn known_prefix(s: &[u8], i: usize) -> Option<usize> {
+    // Few words start like a key, and this runs at every word.
+    if !PREFIX_STARTS[s[i] as usize] {
+        return None;
+    }
     let rest = &s[i..];
-    PREFIXES.iter().find_map(|&(p, min)| {
+    PREFIXES.iter().filter(|(p, _)| p[0] == rest[0]).find_map(|&(p, min)| {
         let tail = rest.strip_prefix(p)?;
         let run = |b: &u8| wordy(*b) || matches!(b, b'=' | b'/' | b'+');
         let n = tail.iter().take(LOOK).take_while(|b| run(b)).count();
