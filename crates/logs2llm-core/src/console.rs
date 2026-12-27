@@ -73,8 +73,9 @@ impl Keeper {
         self.text.extend_from_slice(line);
         self.ends.push(self.text.len());
         self.ansi = ansi;
-        let fits =
-            self.text.len() <= WHOLE || self.console() && self.text.len() <= MAX_BYTES && self.ends.len() <= MAX_LINES;
+        // Every line break counts, or a log of blank lines would seem empty.
+        let fits = self.text.len() + self.ends.len() <= WHOLE
+            || self.console() && self.text.len() <= MAX_BYTES && self.ends.len() <= MAX_LINES;
         if !fits {
             *self = Keeper::disabled();
         }
@@ -106,7 +107,7 @@ impl Keeper {
             };
             display(&String::from_utf8_lossy(clip_middle(&clean, max, &mut Vec::new())))
         };
-        let original = (self.text.len() <= WHOLE).then(|| {
+        let original = (self.text.len() + n <= WHOLE).then(|| {
             let whole = |strip: bool| {
                 let mut s = String::new();
                 let mut hidden = false;
@@ -147,7 +148,14 @@ impl Keeper {
     fn depends(&self, i: usize) -> bool {
         let bare = |i: usize| collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
         let (before, line) = (bare(i - 1), bare(i));
-        if before.len() + line.len() > 2000 {
+        if before.is_empty() || line.is_empty() || before.len() + line.len() > 2000 {
+            return false;
+        }
+        // A name at the end of a line is followed by some punctuation, or the
+        // next line calls its value a value. Anything else saves the search.
+        let ends = before.trim_ascii_end().last().is_some_and(|b| !b.is_ascii_alphanumeric());
+        let value = || line.windows(4).any(|w| w.eq_ignore_ascii_case(b"alue"));
+        if !ends && !value() {
             return false;
         }
         let both = redact::redact(&[before, b"\n", line].concat()).into_owned();

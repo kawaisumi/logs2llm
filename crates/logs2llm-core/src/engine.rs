@@ -354,6 +354,8 @@ impl Analyzer {
         let signature = stack::signature(&body);
         let key = Drain::key(e.level, signature, &self.masked);
         let mut secret = false;
+        // The message was searched for secrets and has none.
+        let mut checked = false;
         let (id, new) = match self.drain.cached(key) {
             Some(id) => (id, false),
             None => {
@@ -361,6 +363,8 @@ impl Analyzer {
                 if let Cow::Owned(clean) = self.redact(head) {
                     self.masked.run(&clean);
                     secret = true;
+                } else {
+                    checked = true;
                 }
                 self.drain.insert(key, e.level, signature, e.exact, &self.masked)
             }
@@ -389,7 +393,7 @@ impl Analyzer {
         }
         self.stats[id].no_values |= secret;
         if id < MAX_TRACKED && !self.drain.templates[id].overflow {
-            self.observe_values(id, &e, head, side);
+            self.observe_values(id, &e, head, side, checked);
         }
         let s = &mut self.stats[id];
         s.count[side as usize] += 1;
@@ -432,7 +436,7 @@ impl Analyzer {
     }
 
     /// Records the values of the variable parts and fields of one event.
-    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8], side: Side) {
+    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8], side: Side, checked: bool) {
         let config = &self.config;
         let s = &mut self.stats[id];
         let earlier = s.count[side as usize];
@@ -441,6 +445,9 @@ impl Analyzer {
         let mut hint = 0;
         // The same words can hold a secret this time, such as a card number.
         let clean = OnceCell::new();
+        if checked {
+            let _ = clean.set(true);
+        }
         let clean = || *clean.get_or_init(|| !config.redact || matches!(redact::redact_line(head), Cow::Borrowed(_)));
         let origin = e.origin.iter().map(|(k, v)| (k.as_bytes(), *v));
         for (k, raw) in origin.chain(e.fields.iter().copied()) {
