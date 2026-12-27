@@ -33,6 +33,7 @@ but there is always one more way to write a secret. Treat a report like the log 
   its beginning is masked. The same goes for what follows a stack frame, or an indented line with a time or a level such as
   `ERROR`, inside it. If it does close, everything in it is masked, an error message included.
 - Lists of `tokens` that consist of digits only, as in `access_tokens=123,456`, because they look like a count.
+- The block below `password: |` when a comment of more than about 250 characters follows the `|`.
 - Sentences that mention a secret and its value in their own words, such as `password was x`.
 - The rest of a password without quotes that contains `&`, `,` or `;` followed by what looks like the next setting, as in
   `password=ab&cd=ef`.
