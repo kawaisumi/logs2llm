@@ -14,3 +14,8 @@ keywords = ["log", "llm", "token", "drain", "cli"]
 lto = "fat"
 codegen-units = 1
 strip = true
+
+# The tests feed megabytes through the engine. Without optimization they come close
+# to their time limits on slow CI machines. Overflow checks stay on.
+[profile.test]
+opt-level = 1
