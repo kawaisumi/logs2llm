@@ -286,9 +286,11 @@ impl Analyzer {
         e.ts = e.ts.filter(|ts| (EARLIEST..LATEST).contains(ts));
         // One absurd time must not stretch the time line over centuries. A jump
         // counts once several events in a row agree on it.
+        let mut stray = false;
         if let (Some(ts), Some(last)) = (e.ts, self.last_ts) {
             if ts.abs_diff(last) > MAX_JUMP && self.strays < 3 {
                 self.strays += 1;
+                stray = true;
                 e.ts = None;
             } else {
                 self.strays = 0;
@@ -298,8 +300,9 @@ impl Analyzer {
             self.zones[e.zoned as usize] += 1;
         }
         // A crash rarely prints a time. The line before it is close enough.
+        // One with a time that nobody believes has none.
         self.last_ts = e.ts.or(self.last_ts);
-        e.ts = self.last_ts;
+        e.ts = self.last_ts.filter(|_| !stray);
         self.events[side as usize] += 1;
         let mut bucket = None;
         if side == Side::Incident {
@@ -350,6 +353,13 @@ impl Analyzer {
             Some(cause) => cause.as_bytes(),
             None => e.head,
         };
+        // "- value: x" above "name: password"
+        let mut joint = Vec::new();
+        if self.config.redact && !e.body.is_empty() && redact::names_value(head) {
+            let lines: Vec<&[u8]> = [head].into_iter().chain(e.body.split(|&b| b == b'\n').take(6)).collect();
+            joint = redact::redact_lines(&lines).swap_remove(0);
+        }
+        let head = if joint.is_empty() { head } else { &joint };
         self.masked.run(head);
         let signature = stack::signature(&body);
         let key = Drain::key(e.level, signature, &self.masked);
@@ -583,7 +593,16 @@ impl Analyzer {
             let value = field_text(&self.config, k.as_bytes(), v).unwrap_or_else(|| "<REDACTED>".into());
             fields = format!("{k}={value}{sep}{fields}");
         }
-        Sample { head: self.text(e.head, MAX_HEAD), body: self.text(e.body, max_body), fields }
+        if e.body.is_empty() {
+            return Sample { head: self.text(e.head, MAX_HEAD), body: String::new(), fields };
+        }
+        // Together, because a name at the end of the message can belong to a value below.
+        let joint = [e.head, b"\n", e.body].concat();
+        let clean = self.redact(&joint);
+        let split = memchr::memchr(b'\n', &clean).unwrap_or(clean.len());
+        let show = |s: &[u8], max| display(&String::from_utf8_lossy(clip_middle(s, max, &mut Vec::new())));
+        let body = clean.get(split + 1..).unwrap_or_default();
+        Sample { head: show(&clean[..split], MAX_HEAD), body: show(body, max_body), fields }
     }
 
     pub fn finish(self) -> Report {
@@ -635,10 +654,12 @@ impl Analyzer {
         }
         let mut sums = [0u64; BUCKETS];
         errors().for_each(|(_, hist)| sums.iter_mut().zip(hist).for_each(|(a, &b)| *a += b as u64));
+        // Buckets are wide when one early event stretches the time line.
+        let first = errors().filter(|(s, _)| s.first <= s.last).map(|(s, _)| s.first).min().unwrap_or(i64::MIN);
         let mut before = 0u64;
         for (i, &n) in sums.iter().enumerate().take(active) {
             if i >= 3 && n * i as u64 > 4 * before && n >= 10 {
-                return Some(self.scale.origin + i as i64 * self.scale.width);
+                return Some((self.scale.origin + i as i64 * self.scale.width).max(first));
             }
             before += n;
         }

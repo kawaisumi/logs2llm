@@ -62,6 +62,8 @@ pub struct Grouper {
     year: i32,
     line_no: u64,
     ansi: Vec<u8>,
+    /// The line before, if it was neither a log line of its own nor long.
+    before: Vec<u8>,
     /// The last line that was only a file name. Linters list findings below it.
     listed: Vec<u8>,
 }
@@ -91,6 +93,7 @@ impl Grouper {
             year: time::NO_YEAR,
             line_no: 0,
             ansi: Vec::new(),
+            before: Vec::new(),
             listed: Vec::new(),
         }
     }
@@ -190,6 +193,33 @@ impl Grouper {
     }
 
     fn push_text(&mut self, line: &[u8], outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
+        if !self.redact {
+            return self.push_line(line, outer_ts, emit);
+        }
+        // The name of a secret can stand on the line before its value. Indented lines
+        // are joined to their event and searched together with it.
+        let mut before = std::mem::take(&mut self.before);
+        let mut clean = None;
+        let near = line.len() <= 2000 && line.first().is_some_and(|&b| b > b' ') && !before.is_empty();
+        if near && redact::may_continue(&before, line) && !opens_key(&before) {
+            let h = text::parse(line, &mut { 2000 });
+            if h.ts.is_none() && h.msg == 0 && h.access.is_none() {
+                clean = redact::redact_lines(&[&before, line]).pop().filter(|c| c != line);
+            }
+        }
+        match &clean {
+            Some(c) if c == redact::SWALLOWED => self.push_line(redact::REDACTED, outer_ts, emit),
+            Some(c) => self.push_line(c, outer_ts, emit),
+            None => self.push_line(line, outer_ts, emit),
+        }
+        before.clear();
+        if line.len() <= 2000 {
+            before.extend_from_slice(line);
+        }
+        self.before = before;
+    }
+
+    fn push_line(&mut self, line: &[u8], outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
         if line.iter().all(|&b| b <= b' ') {
             // A blank line ends plain continuations but not a trace.
             self.listed.clear();

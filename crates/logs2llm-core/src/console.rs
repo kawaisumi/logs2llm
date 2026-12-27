@@ -32,6 +32,13 @@ pub struct ExcerptLine {
     pub distance: u32,
 }
 
+/// Lines that are searched for secrets together.
+#[derive(Clone, Copy)]
+struct Block {
+    start: usize,
+    len: usize,
+}
+
 #[derive(Default)]
 pub struct Keeper {
     text: Vec<u8>,
@@ -97,18 +104,40 @@ impl Keeper {
             return Kept { original: None, excerpt: Vec::new() };
         }
         let key = if redact { self.hidden() } else { vec![false; n] };
-        let show = |i: usize, line: &[u8], max: usize| -> String {
-            let clean: Cow<[u8]> = if key[i] || redact && i > 0 && self.depends(i) {
+        let blocks = if redact { self.blocks(&key) } else { Vec::new() };
+        // The blocks around the lines asked for last, which come in order.
+        let mut near: (usize, Vec<Vec<u8>>) = (usize::MAX, Vec::new());
+        let mut show = |i: usize, line: &[u8], max: usize| -> Option<String> {
+            let mut joined = Vec::new();
+            let clean: Cow<[u8]> = if key[i] {
                 Cow::Borrowed(redact::REDACTED)
             } else if redact {
+                let block = blocks[i];
+                if block.len > 1 {
+                    if near.0 != block.start {
+                        let lines: Vec<&[u8]> = (block.start..block.start + block.len).map(|k| self.bare(k)).collect();
+                        near = (block.start, redact::redact_lines(&lines));
+                    }
+                    let clean = &near.1[i - block.start];
+                    if clean == redact::SWALLOWED {
+                        return None;
+                    }
+                    let bare = self.bare(i);
+                    if clean != bare {
+                        // Keep what a collector or a container tool put in front.
+                        joined.extend_from_slice(line.strip_suffix(bare).unwrap_or_default());
+                        joined.extend_from_slice(clean.strip_prefix(redact::SWALLOWED).unwrap_or(clean));
+                    }
+                }
+                let line = if joined.is_empty() { line } else { &joined };
                 redact::redact_line(line)
             } else {
                 Cow::Borrowed(line)
             };
-            display(&String::from_utf8_lossy(clip_middle(&clean, max, &mut Vec::new())))
+            Some(display(&String::from_utf8_lossy(clip_middle(&clean, max, &mut Vec::new()))))
         };
         let original = (self.text.len() + n <= WHOLE).then(|| {
-            let whole = |strip: bool| {
+            let mut whole = |strip: bool| {
                 let mut s = String::new();
                 let mut hidden = false;
                 for (i, &key) in key.iter().enumerate() {
@@ -124,8 +153,10 @@ impl Keeper {
                     hidden &= key;
                     let l = self.line(i);
                     let l = if strip { collector_stamp(l, &mut { time::NO_YEAR }).0 } else { l };
-                    s.push_str(&show(i, l, usize::MAX));
-                    s.push('\n');
+                    if let Some(text) = show(i, l, usize::MAX) {
+                        s.push_str(&text);
+                        s.push('\n');
+                    }
                 }
                 s
             };
@@ -137,29 +168,60 @@ impl Keeper {
             let order = self.rank();
             for (distance, i) in order.into_iter().take(MAX_EXCERPT) {
                 let l = collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
-                excerpt.push(ExcerptLine { line: i as u64 + 1, text: show(i, l, MAX_LINE), distance });
+                if let Some(text) = show(i, l, MAX_LINE) {
+                    excerpt.push(ExcerptLine { line: i as u64 + 1, text, distance });
+                }
             }
         }
         Kept { original, excerpt }
     }
 
-    /// Whether line `i` holds a secret that only the line before gives away:
-    /// `- name: DB_PASSWORD` and then `value: x`.
-    fn depends(&self, i: usize) -> bool {
-        let bare = |i: usize| collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
-        let (before, line) = (bare(i - 1), bare(i));
-        if before.is_empty() || line.is_empty() || before.len() + line.len() > 2000 {
+    /// Line `i` without what a collector or a container tool put in front.
+    fn bare(&self, i: usize) -> &[u8] {
+        let line = collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
+        text::strip_container_prefix(line).0
+    }
+
+    /// Finds the lines around each line that may complete a secret. A line with
+    /// its own time or level never belongs to the one before, or a line such as
+    /// `password="` could hide the error below it.
+    fn blocks(&self, key: &[bool]) -> Vec<Block> {
+        const LINES: usize = 64;
+        const BYTES: usize = 16 * 1024;
+        /// Lines that the next block repeats, so that no pair is torn apart.
+        const OVERLAP: usize = 8;
+        let n = self.ends.len();
+        let mut out = vec![Block { start: 0, len: 0 }; n];
+        let mut start = 0;
+        while start < n {
+            let mut bytes = self.bare(start).len();
+            let mut end = start + 1;
+            let mut linked = false;
+            while end < n && end - start < LINES && bytes < BYTES && !key[end] && !self.independent(end) {
+                linked |= redact::may_continue(self.bare(end - 1), self.bare(end));
+                bytes += self.bare(end).len();
+                end += 1;
+            }
+            let full = end < n && !key[end] && end - start > 2 * OVERLAP && !self.independent(end);
+            let len = if linked { end - start } else { 1 };
+            for (i, b) in out[start..end].iter_mut().enumerate().filter(|b| b.1.len == 0) {
+                *b = if linked { Block { start, len } } else { Block { start: start + i, len: 1 } };
+            }
+            start = if full { end - OVERLAP } else { end };
+        }
+        out
+    }
+
+    fn independent(&self, i: usize) -> bool {
+        let line = self.bare(i);
+        let line = &line[..line.len().min(2000)];
+        if line.trim_ascii().is_empty() {
             return false;
         }
-        // A name at the end of a line is followed by some punctuation, or the
-        // next line calls its value a value. Anything else saves the search.
-        let ends = before.trim_ascii_end().last().is_some_and(|b| !b.is_ascii_alphanumeric());
-        let value = || line.windows(4).any(|w| w.eq_ignore_ascii_case(b"alue"));
-        if !ends && !value() {
-            return false;
-        }
-        let both = redact::redact(&[before, b"\n", line].concat()).into_owned();
-        both != [&redact::redact(before)[..], b"\n", &redact::redact(line)].concat()
+        let h = text::parse(line, &mut { time::NO_YEAR });
+        let object = line.starts_with(b"{") && line.ends_with(b"}");
+        let level = line[0] > b' ' && (h.msg > 0 || h.level >= Level::Error);
+        h.ts.is_some() || level || h.access.is_some() || object
     }
 
     /// Marks lines that hold a secret which only their neighbors reveal: private
@@ -167,7 +229,7 @@ impl Keeper {
     fn hidden(&self) -> Vec<bool> {
         let n = self.ends.len();
         let mut out = vec![false; n];
-        let bare = |i: usize| collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
+        let bare = |i: usize| self.bare(i);
         let indent = |s: &[u8]| s.iter().take_while(|b| **b == b' ').count();
         let mut i = 0;
         while i < n {
