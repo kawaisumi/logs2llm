@@ -15,14 +15,21 @@
 
 ## What it does not protect
 
+Masking is best effort. It covers the usual notations of names and values and is tested against thousands of combinations,
+but there is always one more way to write a secret. Treat a report like the log it came from, and read it before you share it.
+
 - Secrets without a recognizable shape, name or context, such as a random word in a sentence.
 - IP addresses, host names, user names, file paths and business data. These stay, because they are often the clue.
 - Secrets broken across several log lines, unless the layout is a common one: PEM private keys, YAML and formatted JSON, a
   command continued with `\`, and an indented or quoted value right below its name. The layouts that are tested are listed in
   [`masking_grid.rs`](crates/logs2llm-core/tests/masking_grid.rs). Not covered, among others: a bare value below its name without
-  indentation, a blank line or a line of another program between the two, a value that is itself split over lines, a line with its
+  indentation or below a name that ends a sentence (`bad credentials:`), a blank line or a line of another program between the two, a value that is itself split over lines, a line with its
   own time or level below the name (it is treated as a new log entry, so that nobody can hide an error that way), and more than
   2,000 bytes or six lines between a name and its value.
+- These layouts in particular: fields of an HTTP multipart form, names and values nested below a key such as `passwords:`,
+  YAML tags (`!vault |`, `!!str`), lines that all start with `+`, `-` or `#` as in a diff or a commented file, JSON over several
+  lines without indentation, and the `data` of a Kubernetes `Secret`.
+- Sentences that mention a secret and its value in their own words, such as `password was x`.
 - Numbers next to `pass` that look like the output of a test runner, such as `pass: 12, fail: 0`, unless a user, login or account
   is mentioned before them.
 - Anything when you pass `--no-redact`.

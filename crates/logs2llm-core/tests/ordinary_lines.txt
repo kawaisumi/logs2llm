@@ -55,3 +55,16 @@ error: secret not found:
 "value": 12,
 retry with \
   --region eu-west-1
+error: missing secrets:
+  - DB_HOST is not set
+  - DB_PORT is not set
+Error: bad credentials:
+  connection refused by 10.0.0.1
+token: signature verification failed
+credentials: open /etc/app/credentials: no such file
+x509: private key: unknown format
+api key: quota exceeded for project 12
+PWD=/srv/app
+<property name="region">eu</property>
+<input value="Send" name="submit">
+region: Some("eu")

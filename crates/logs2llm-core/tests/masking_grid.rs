@@ -82,6 +82,11 @@ const STYLES: &[&str] = &[
     r"{\u0027K\u0027: \u0027V\u0027}",
     r"K\u003dV",
     r"K\x3DV",
+    r"K\x20=\x20V",
+    r"{\x22K\x22:\x20\x22V\x22}",
+    r"K=a\x20V",
+    r"K=a\u0020V",
+    "K: str = V",
     "{&quot;K&quot;:&quot;V&quot;}",
     "{&#34;K&#34;:&#34;V&#34;}",
     "{&#x22;K&#x22;:&#x22;V&#x22;}",
@@ -111,6 +116,40 @@ const STYLES: &[&str] = &[
     "export K=V",
     "-DK=V",
     "-e K=V",
+    "K=V name=\"b\"",
+    "K: V name = \"b\"",
+    "K: V | b = 'c'",
+    "K=V (\"b\")",
+    "K: V, b: \"c\"",
+    "Config { K: Some(\"V\") }",
+    "K: Some(Secret(\"V\"))",
+    "K: Secret(\"V\")",
+    "K=Some(\\\"V\\\")",
+    "K=b'V'",
+    "{'K': b'V'}",
+    "K=u'V'",
+    "K=r\"V\"",
+    "K: r#\"V\"#",
+    "K = f\"V\"",
+    "K = new String(\"V\")",
+    "K: str = 'V'",
+    "K: Option<String> = Some(\"V\")",
+    "K: string | null = \"V\"",
+    "K: Optional[str] = 'V'",
+    "K[]=V",
+    "K[0]=V",
+    "(K)=V",
+    "{\"name\":\"K\",\"content\":\"V\"}",
+    "{\"name\":\"K\",\"default\":\"V\"}",
+    "{\"k\":\"K\",\"v\":\"V\"}",
+    "<property name=\"K\">V</property>",
+    "<property name='K' type='x'>V</property>",
+    "<entry key=\"K\">V</entry>",
+    "<Data Name=\"K\">V</Data>",
+    "<input value=\"V\" name=\"K\">",
+    "<input name=\"K\" type=\"text\" value=\"V\">",
+    "<K><value>V</value></K>",
+    "<bean><property name=\"K\"><value>V</value></property></bean>",
 ];
 
 /// How a name and a value are spread over lines.
@@ -303,6 +342,7 @@ fn no_half_secret_hides_the_next_line() {
         "[ERROR] payment down",
         "{\"level\":\"fatal\",\"msg\":\"payment down\"}",
         "level=error msg=\"payment down\"",
+        "  FATAL payment down",
     ];
     let mut hidden = Vec::new();
     for half in HALVES {
@@ -319,6 +359,61 @@ fn no_half_secret_hides_the_next_line() {
         }
     }
     fail_on(hidden, HALVES.len() * 2 * NEXT.len() * 3);
+}
+
+/// The time may grow with the input and no faster, for every notation, on one
+/// line, inside JSON, and in lines that are searched together. An absolute limit
+/// missed a search that was quadratic, because its input was not long enough.
+#[test]
+fn time_grows_linearly() {
+    const TIMES: usize = 12;
+    // The size is past the limits of the joined search, where other code takes over.
+    // A debug build has time for every fifth case; CI runs all in a release build.
+    let (small, step) = if cfg!(debug_assertions) { (20_000, 5) } else { (100_000, 1) };
+    let extra = [
+        "\"K\" ", "K: ", "K ", "--K \\", "value: ", "<", "Some(", "K: Some(", "name=\"", "K[", "K: a b=", "&amp;",
+        "\\x22",
+    ];
+    let places = [
+        "ERROR @\n",
+        "ERROR x\n- name: DB_PASSWORD\n  value: @\nERROR y\n",
+        "{\"level\":\"error\",\"msg\":\"@\"}\n",
+        "password:\n  \"@\n",
+    ];
+    let units: Vec<String> = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ").collect();
+    let jobs: Vec<(&str, &String)> =
+        places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).step_by(step).collect();
+    let queue = std::sync::Mutex::new(jobs);
+    let slow = std::sync::Mutex::new(Vec::new());
+    let seconds = |place: &str, unit: &str, size: usize| {
+        let mut text = unit.repeat(size / unit.len());
+        if place.starts_with('{') {
+            text = serde_json::to_string(&text).unwrap().trim_matches('"').to_string();
+        }
+        let log = place.replace('@', &text);
+        let t = std::time::Instant::now();
+        let mut a = Analyzer::new(Config::default());
+        a.feed(log.as_bytes()).unwrap();
+        a.finish();
+        t.elapsed().as_secs_f64()
+    };
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                let Some((place, unit)) = queue.lock().unwrap().pop() else { return };
+                // Another program can disturb one measurement, not three.
+                let grows = |_| {
+                    let (a, b) = (seconds(place, unit, small), seconds(place, unit, small * TIMES));
+                    (b > 0.05 && b > a * TIMES as f64 * 3.0).then_some((a, b))
+                };
+                let all: Option<Vec<_>> = (0..3).map(grows).collect();
+                if let Some(times) = all {
+                    slow.lock().unwrap().push(format!("{unit:?} in {place:?}: {times:?}"));
+                }
+            });
+        }
+    });
+    fail_on(slow.into_inner().unwrap(), places.len() * units.len());
 }
 
 /// Ordinary lines, alone and next to each other, come out as they went in.

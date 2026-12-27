@@ -39,7 +39,7 @@ jobs:
       - run: cargo build --release --workspace --locked
       - run: cargo build --release --locked -p logs2llm-core --example gen_log
       - run: scripts/bench.py
-      - run: cargo test --release --locked -p logs2llm-core --test hostile
+      - run: cargo test --release --locked -p logs2llm-core --test hostile --test masking_grid
 
   minimum-rust:
     runs-on: ubuntu-latest

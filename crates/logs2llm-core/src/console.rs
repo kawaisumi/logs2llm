@@ -198,8 +198,11 @@ impl Keeper {
             let mut end = start + 1;
             let mut linked = false;
             while end < n && end - start < LINES && bytes < BYTES && !key[end] && !self.independent(end) {
-                linked |= redact::may_continue(self.bare(end - 1), self.bare(end));
                 bytes += self.bare(end).len();
+                if bytes > BYTES {
+                    break;
+                }
+                linked |= redact::may_continue(self.bare(end - 1), self.bare(end));
                 end += 1;
             }
             let full = end < n && !key[end] && end - start > 2 * OVERLAP && !self.independent(end);
@@ -220,7 +223,12 @@ impl Keeper {
         }
         let h = text::parse(line, &mut { time::NO_YEAR });
         let object = line.starts_with(b"{") && line.ends_with(b"}");
-        let level = line[0] > b' ' && (h.msg > 0 || h.level >= Level::Error);
+        // An indented "error: x" can belong to a message, "FATAL x" does not.
+        let stated = line.trim_ascii_start().split(|b| !b.is_ascii_alphabetic()).next().unwrap_or_default();
+        let level = match line[0] > b' ' {
+            true => h.msg > 0 || h.level >= Level::Error,
+            false => [&b"FATAL"[..], b"ERROR", b"CRITICAL", b"PANIC"].contains(&stated),
+        };
         h.ts.is_some() || level || h.access.is_some() || object
     }
 
@@ -258,7 +266,7 @@ impl Keeper {
             // "password: |" with the value below.
             if redact::opens_below(l) {
                 let own = indent(l);
-                while i + 1 < n && (indent(bare(i + 1)) > own || bare(i + 1).is_empty()) {
+                while i + 1 < n && !self.independent(i + 1) && (indent(bare(i + 1)) > own || bare(i + 1).is_empty()) {
                     i += 1;
                     out[i] = true;
                 }
