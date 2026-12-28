@@ -244,6 +244,7 @@ const FRAMES: &[(&str, &str)] = &[
     ("web_1    | ", ""),
     ("[pod/api-7d9f/web] ", ""),
     ("2026-05-01T10:00:00.000000000Z ", ""),
+    ("05-01 10:00:00.123  1412  1460 E ShopSvc: ", ""),
 ];
 
 /// Reports in every form: the library's own, as it is, as a summary, as a diff.
@@ -576,6 +577,8 @@ fn time_grows_linearly() {
         "ERROR x\n- name: DB_PASSWORD\n  value: @\nERROR y\n",
         "{\"level\":\"error\",\"msg\":\"@\"}\n",
         "password:\n  \"@\n",
+        "1.1.1.1 - - [01/May/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 500 1 \"-\" \"@\"\n",
+        "fail: A.B[0]\n      @\n",
     ];
     let pem = ["BEGIN", "END"].map(|s| format!("-----{s} PRIVATE KEY----- "));
     // Each kind of name has rules of its own for where its value ends.

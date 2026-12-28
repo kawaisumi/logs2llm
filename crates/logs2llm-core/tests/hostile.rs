@@ -112,6 +112,13 @@ fn worst_cases_stay_fast() {
         ("one long list", [b"token:\n".to_vec(), mb("- a\n")].concat()),
         ("values without names", mb("- value: a\n  value: b\n")),
         ("open brackets below", mb("\"token\": [\n")),
+        ("android traces", mb("05-01 10:00:00.123  1412  1460 E Shop: \tat a.b(c.java:1)\n")),
+        (".net headers", mb("fail: A.B[0]\n")),
+        (".net messages", mb("fail: A.B[0]\n      x\n")),
+        ("ruby loggers", mb("E, [2026-05-01T10:00:00.123456 #41] ERROR -- : x\n")),
+        ("quoted access fields", mb("1.1.1.1 - - [01/May/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 500 1 \"a\" \"b\" \"c\" \"d\" \"e\"\n")),
+        ("long access log entry", [b"1.1.1.1 - - [01/May/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 500 1 ".to_vec(), mb("\"a\" ")].concat()),
+        ("mongodb", mb("{\"t\":{\"$date\":\"2026-05-01T10:00:00Z\"},\"s\":\"E\",\"msg\":\"x\",\"attr\":{\"error\":{\"a\":[[{}]]}}}\n")),
         ("continued commands", mb("--token \\\n")),
     ];
     // Long lines are cut before most steps, so also try many at the cut size.
@@ -168,6 +175,15 @@ fn worst_cases_stay_fast() {
             });
         }
     });
+}
+
+/// The message of a .NET log entry is on the line below its header. No more than that.
+#[test]
+fn a_header_takes_one_line() {
+    let out = run(b"info: A.B[0]\nERROR one\ninfo: A.B[0]\n      fine\nERROR two\ninfo: A.B[0]\n2026-05-01 10:00:00 ERROR three\n");
+    for want in ["one", "two", "three"] {
+        assert!(out.contains(want), "{want} missing in {out}");
+    }
 }
 
 #[test]

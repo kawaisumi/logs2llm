@@ -115,14 +115,15 @@ impl Keeper {
                 let block = blocks[i];
                 if block.len > 1 {
                     if near.0 != block.start {
-                        let lines: Vec<&[u8]> = (block.start..block.start + block.len).map(|k| self.bare(k)).collect();
+                        let lines: Vec<&[u8]> =
+                            (block.start..block.start + block.len).map(|k| self.message(k)).collect();
                         near = (block.start, redact::redact_lines(&lines));
                     }
                     let clean = &near.1[i - block.start];
                     if clean == redact::SWALLOWED {
                         return None;
                     }
-                    let bare = self.bare(i);
+                    let bare = self.message(i);
                     if clean != bare {
                         // Keep what a collector or a container tool put in front.
                         joined.extend_from_slice(line.strip_suffix(bare).unwrap_or_default());
@@ -178,8 +179,19 @@ impl Keeper {
 
     /// Line `i` without what a collector or a container tool put in front.
     fn bare(&self, i: usize) -> &[u8] {
-        let line = collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
-        text::strip_container_prefix(line).0
+        let line = |i| {
+            let line = collector_stamp(self.line(i), &mut { time::NO_YEAR }).0;
+            text::strip_container_prefix(line).0
+        };
+        let own = line(i);
+        let before = if i > 0 { line(i - 1) } else { b"" };
+        &own[text::same_message(before, own).unwrap_or(0)..]
+    }
+
+    /// Line `i` without the time and tag of an Android entry as well.
+    fn message(&self, i: usize) -> &[u8] {
+        let line = self.bare(i);
+        &line[text::android_text(line).unwrap_or(0)..]
     }
 
     /// Finds the lines around each line that may complete a secret. A line with
@@ -202,7 +214,7 @@ impl Keeper {
                 if bytes > BYTES {
                     break;
                 }
-                linked |= redact::may_continue(self.bare(end - 1), self.bare(end));
+                linked |= redact::may_continue(self.message(end - 1), self.message(end));
                 end += 1;
             }
             let full = end < n && !key[end] && end - start > 2 * OVERLAP && !self.independent(end);
@@ -235,7 +247,7 @@ impl Keeper {
     fn hidden(&self) -> Vec<bool> {
         let n = self.ends.len();
         let mut out = vec![false; n];
-        let bare = |i: usize| self.bare(i);
+        let bare = |i: usize| self.message(i);
         let indent = |s: &[u8]| s.iter().take_while(|b| **b == b' ').count();
         let mut i = 0;
         while i < n {
@@ -381,7 +393,7 @@ fn plain(line: &[u8]) -> bool {
         return false;
     }
     let h = text::parse(&line[..line.len().min(2000)], &mut { time::NO_YEAR });
-    h.ts.is_none() && h.access.is_none()
+    h.ts.is_none() && h.access.is_none() && !text::has_logger(line)
 }
 
 /// Has a word, unlike `}` or `});`, which only make sense with their neighbors.

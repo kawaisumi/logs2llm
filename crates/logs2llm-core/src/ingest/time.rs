@@ -128,6 +128,19 @@ pub fn parse(s: &[u8], year: &mut i32) -> Option<(i64, usize)> {
             *year = y as i32;
             return Some((t, end));
         }
+        if c == b' ' && b.is_ascii_digit() && s.get(6) == Some(&b' ') && s.get(11) == Some(&b' ') {
+            // Redis: 26 Dec 2026 13:00:01.200
+            let (secs, ms, end) = clock(s, 12)?;
+            let y = num(s, 7, 4)?;
+            let t = millis(y, month(&s[3..])?, num(s, 0, 2)?, secs, ms)?;
+            *year = y as i32;
+            return Some((t, end));
+        }
+        if c == b'-' && b.is_ascii_digit() && s.get(5) == Some(&b' ') && s.get(14) == Some(&b'.') {
+            // Android: 12-26 13:00:07.486
+            let (secs, ms, end) = clock(s, 6)?;
+            return Some((millis(*year as i64, num(s, 0, 2)?, num(s, 3, 2)?, secs, ms)?, end));
+        }
         return None;
     }
     if a.is_ascii_uppercase() {
@@ -232,6 +245,8 @@ mod tests {
             assert_eq!((t.as_str(), n), (want, s.len()), "{s}");
         }
         assert_eq!(p("Mar  4 05:06:07 host").unwrap().0, "03-04 05:06:07");
+        assert_eq!(p("03-04 05:06:07.486  1412 I x"), Some(("03-04 05:06:07".into(), 18)));
+        assert_eq!(p("04 Mar 2026 05:06:07.200 * x"), Some((want.into(), 24)));
         assert_eq!(p("Mar 14 05:06:07 host").unwrap().0, "03-14 05:06:07");
         assert_eq!(p("E0304 05:06:07.123456       1 x.go").unwrap().0, "03-04 05:06:07");
     }

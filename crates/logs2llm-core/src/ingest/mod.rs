@@ -34,6 +34,8 @@ pub struct Event<'a> {
     pub origin: Option<(&'static str, &'a [u8])>,
     /// Structured details: JSON members as written, or `key=value` pairs.
     pub fields: &'a [(&'a [u8], &'a [u8])],
+    /// The whole line of an access log entry.
+    pub access: Option<&'a [u8]>,
     /// The fields are part of the message, as in logfmt.
     pub inline: bool,
 }

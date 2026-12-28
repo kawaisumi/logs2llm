@@ -642,3 +642,151 @@ fn a_final_crash_inherits_the_time_of_the_line_before() {
         analyze(b"2026-05-01 10:00:00 INFO ok\n2026-05-01 10:00:09 INFO ok\npanic: boom\n\ngoroutine 1 [running]:\n");
     assert!(r.templates.iter().any(|t| t.template.contains("boom") && t.first_seen == r.time_range.map(|x| x.1)));
 }
+
+/// Each writer has its own way to state time and level. A log that it does not
+/// know must not look like a log without errors.
+#[test]
+fn log_writers_are_recognized() {
+    type Line = fn(usize, &str, &str) -> String;
+    fn at(s: usize) -> String {
+        format!("{:02}:{:02}:{:02}", 10 + s / 3600, s / 60 % 60, s % 60)
+    }
+    let writers: [(&str, bool, Line); 7] = [
+        ("laravel", true, |s, l, m| format!("[2026-05-01 {}] production.{l}: {m}", at(s))),
+        ("ruby logger", true, |s, l, m| format!("{}, [2026-05-01T{}.123456 #41] {l:>5} -- : {m}", &l[..1], at(s))),
+        ("mongodb", true, |s, l, m| {
+            let head = format!("{{\"t\":{{\"$date\":\"2026-05-01T{}.123+00:00\"}},\"s\":\"{}\"", at(s), &l[..1]);
+            format!("{head},\"c\":\"STORAGE\",\"id\":22943,\"ctx\":\"conn7\",\"msg\":\"{m}\"}}")
+        }),
+        ("redis", true, |s, l, m| {
+            let sign = if l == "ERROR" { '#' } else { '*' };
+            format!("1:M 01 May 2026 {}.123 {sign} {m}", at(s))
+        }),
+        ("android", true, |s, l, m| format!("05-01 {}.123  1412  1460 {} ShopSvc: {m}", at(s), &l[..1])),
+        ("android, brief", false, |_, l, m| format!("{}/ShopSvc( 1412): {m}", &l[..1])),
+        (".net", false, |_, l, m| format!("{}: Shop.Worker[0]\n      {m}", if l == "ERROR" { "fail" } else { "info" })),
+    ];
+    for (name, timed, line) in writers {
+        let mut log = String::new();
+        for i in 0..2000 {
+            let _ = writeln!(log, "{}", line(i, "INFO", &format!("handled order {} in {} ms", i * 7919, i % 50)));
+            if i > 1000 && i % 20 == 0 {
+                let _ = writeln!(log, "{}", line(i, "ERROR", &format!("cannot save order: disk is full, sku {i}")));
+            }
+        }
+        for min_level in [None, Some(Level::Error)] {
+            let r = analyze_with(log.as_bytes(), Config { min_level, ..Config::default() });
+            let errors = r.levels.iter().find(|l| l.0 == Level::Error).map_or(0, |l| l.1);
+            assert_eq!(errors, 49, "{name}: {:?}", r.levels);
+            assert_eq!(r.time_range.is_some(), timed, "{name}");
+            assert!(r.excerpt.is_empty(), "{name} was taken for build output");
+            assert!(r.templates[0].template.contains("disk is full"), "{name}: {:?}", r.templates[0]);
+            assert!(!render(&r, 1000, Format::Text).contains("state no level"), "{name}");
+        }
+    }
+}
+
+#[test]
+fn unknown_levels_are_admitted() {
+    let log: String = (0..3000).map(|i| format!("[{i}] order {} was not saved to disk\n", i * 7919)).collect();
+    let note = "3000 of 3000 events state no level";
+    for min_level in [None, Some(Level::Error)] {
+        let r = analyze_with(log.as_bytes(), Config { min_level, ..Config::default() });
+        for format in [Format::Markdown, Format::Text, Format::Json] {
+            assert!(render(&r, 1000, format).contains(note), "{}", render(&r, 1000, format));
+        }
+    }
+    let known = analyze("2026-05-01 10:00:00 INFO fine\n".repeat(3000).as_bytes());
+    assert!(!render(&known, 1000, Format::Text).contains("state no level"));
+}
+
+/// An access log entry has fields of its own at the end. The reason of a failure is often there.
+#[test]
+fn access_logs_keep_their_extra_fields() {
+    let mut envoy = String::new();
+    let mut nginx = String::new();
+    for i in 0..2000 {
+        let bad = i > 1200 && i % 10 == 0;
+        let (status, flags) = match bad {
+            true => ("503", "UF,URX upstream_reset_before_response_started{connection_timeout}"),
+            false => ("200", "- via_upstream"),
+        };
+        let time = &stamp(i)[11..];
+        let _ = writeln!(
+            envoy,
+            "[2026-05-01T{time}.118Z] \"POST /v2/reserve HTTP/2\" {status} {flags} - \"-\" 211 0 {} 1 \"10.8.0.166:8080\" zone=az{}",
+            i % 90,
+            if bad { 4 } else { i % 3 }
+        );
+        let _ = writeln!(
+            nginx,
+            "10.0.0.{} - - [01/May/2026:{time} +0000] \"GET /cart HTTP/1.1\" {status} 512 \"-\" \"Mozilla/5.0 (X11; Linux x86_64) {}\" \"{}\"",
+            i % 250,
+            "AppleWebKit/537.36 ".repeat(8),
+            if bad { "cache-node-7" } else { "cache-node-1" }
+        );
+    }
+    let out = render(&analyze(envoy.as_bytes()), 1000, Format::Text);
+    for want in ["UF,URX", "upstream_reset_before_response_started{connection_timeout}", "zone=az4"] {
+        assert!(out.contains(want), "{want} missing in {out}");
+    }
+    let out = render(&analyze(nginx.as_bytes()), 1000, Format::Text);
+    assert!(out.contains("cache-node-7"), "{out}");
+}
+
+/// `seconds` of orders, one message per region and `every` seconds, and a nightly job.
+fn shop(seconds: usize, every: usize, regions: &[&str], extra: &str) -> String {
+    let mut log = format!("{} INFO db pool ready size=50 timeout=30s\n", stamp(0));
+    for s in (0..seconds).step_by(every) {
+        let (region, amount) = (regions[s / every % regions.len()], s * 7919 % 300);
+        let _ = writeln!(log, "{} INFO order placed region={region} amount={amount}", stamp(s));
+        if s % (every * 40) == 0 {
+            let _ = writeln!(log, "{} WARN slow reply from cache after {} ms", stamp(s), 200 + amount);
+        }
+    }
+    log + extra
+}
+
+/// What is missing can be the incident, and "nothing changed" is a claim.
+#[test]
+fn diff_sees_what_is_missing() {
+    let regions = ["us", "eu", "jp"];
+    let backup = format!("{} INFO backup finished chunks=60\n", stamp(3500));
+    let base = shop(3600, 1, &regions, &backup);
+    let text = |now: &str| render(&diff(&base, now), 1000, Format::Text);
+    let quiet = "No new or surging templates";
+
+    // As many regions and the same time, a twentieth of the orders.
+    let out = text(&shop(3600, 20, &regions, &backup));
+    assert!(out.contains("Traffic fell") && out.contains("DROP to 1/20 (baseline 3600)"), "{out}");
+    let json = render(&diff(&base, &shop(3600, 20, &regions, &backup)), 1000, Format::Json);
+    assert!(json.contains("Traffic fell") && json.contains("\"drop\""), "{json}");
+
+    let out = text(&shop(3600, 1, &["us"], &backup));
+    assert!(out.contains("region=eu gone (was x1200 of 3600)") && out.contains("region=jp gone"), "{out}");
+
+    let out = text(&shop(3600, 1, &regions, ""));
+    assert!(out.contains("GONE (baseline 1)") && out.contains("backup finished"), "{out}");
+
+    let out = text(&shop(3600, 1, &regions, &backup).replace("size=50", "size=5"));
+    assert!(out.contains("size=5 (was 50)"), "{out}");
+
+    let out = text(&shop(3600, 1, &["us", "eu", "jp", "br"], &backup));
+    assert!(out.contains("not in the baseline: region=br"), "{out}");
+
+    // Nothing happened, or the second log is only shorter.
+    for now in [base.clone(), shop(3600, 1, &["jp", "us", "eu"], &backup), shop(1200, 1, &regions, "")] {
+        let out = text(&now);
+        assert!(out.contains(quiet) && !out.contains("Traffic"), "{out}");
+        assert!(out.contains("Not compared:"), "{out}");
+    }
+}
+
+/// Without times, a shorter log and less traffic look the same.
+#[test]
+fn diff_does_not_guess_about_traffic_without_times() {
+    let row = "INFO order placed\n";
+    let out = render(&diff(&row.repeat(2000), &row.repeat(100)), 1000, Format::Text);
+    assert!(out.contains("2000 baseline events, 100 incident events"), "{out}");
+    assert!(!out.contains("Traffic") && out.contains("cannot tell"), "{out}");
+}
