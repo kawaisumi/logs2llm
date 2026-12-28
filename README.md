@@ -43,8 +43,10 @@ Values: `...; changed {} x6, {"db.pool.max": {"from": 50, "to": 5}} x3 (line 216
 With Rust 1.85 or newer:
 
 ```sh
-cargo install --git https://github.com/kawaisumi/logs2llm logs2llm
+cargo install logs2llm
 ```
+
+To use it as a library: `cargo add logs2llm-core`.
 
 ## Use
 
