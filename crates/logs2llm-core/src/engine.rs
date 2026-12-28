@@ -711,7 +711,7 @@ impl Analyzer {
         let spans = (span(self.base_range), span(self.range));
         let timed = is_diff && self.base_range.0 < self.base_range.1 && self.range.0 <= self.range.1;
         // A few seconds say nothing about how long a log is.
-        let time = (timed && spans.0 >= 60_000).then(|| spans.1 as f64 / spans.0 as f64);
+        let time = (timed && spans.0 >= 60_000).then_some(spans.1 as f64 / spans.0 as f64);
         let size = diff::size(self.stats.iter().map(|s| (s.count[0], s.count[1])), time);
         let volume = if timed { diff::volume((self.events[0], spans.0), (total, spans.1)) } else { None };
         let mut rare_gone = 0;
