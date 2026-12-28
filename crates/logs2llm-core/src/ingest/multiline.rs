@@ -58,6 +58,9 @@ pub struct Grouper {
     access: Vec<u8>,
     /// The beginning of the last line, for messages that Android splits.
     front: Vec<u8>,
+    /// The front that was taken off the current line. The line gets it back when
+    /// it begins an event after all, or an error would lose its level.
+    taken: Vec<u8>,
     origin: Vec<u8>,
     place: Option<&'static str>,
     /// Origin of the line being read.
@@ -96,6 +99,7 @@ impl Grouper {
             exact: false,
             access: Vec::new(),
             front: Vec::new(),
+            taken: Vec::new(),
             origin: Vec::new(),
             place: None,
             now: Vec::new(),
@@ -115,6 +119,7 @@ impl Grouper {
     /// Takes one line and passes every event it completes to `emit`.
     pub fn push(&mut self, raw: &[u8], emit: &mut impl FnMut(Event)) {
         self.line_no += 1;
+        self.taken.clear();
         let mut ansi = std::mem::take(&mut self.ansi);
         let (line, origin) = text::strip_container_prefix(lines::strip_ansi(raw, &mut ansi));
         self.now_place = origin.map(|o| o.0);
@@ -128,7 +133,8 @@ impl Grouper {
         let (line, outer) = collector_stamp(line, &mut self.year);
         if !(line.first() == Some(&b'{') && self.push_json(line, emit)) {
             let same = text::same_message(&self.front, line);
-            let text = &line[same.unwrap_or(0)..];
+            let (front, text) = line.split_at(same.unwrap_or(0));
+            self.taken.extend_from_slice(front);
             self.front.clear();
             self.front.extend_from_slice(&line[..line.len().min(240)]);
             let line = shorten(text, self.redact);
@@ -255,8 +261,11 @@ impl Grouper {
         let quick = first.is_ascii_digit() && self.trace == Trace::None;
         if std::mem::take(&mut self.announced) && self.active && !blank && line.starts_with(b"    ") {
             // One message must not differ from another only in its second line.
+            // Searched alone, as the name of the logger can look like the name of a secret.
+            let text = line.trim_ascii_start();
+            let clean = if self.redact { redact::redact_line(text) } else { Cow::Borrowed(text) };
             self.head.push(b' ');
-            self.head.extend_from_slice(line.trim_ascii_start());
+            self.head.extend_from_slice(&clean);
             return;
         }
         if self.active && self.in_secret(line) {
@@ -286,6 +295,14 @@ impl Grouper {
             }
         }
         self.flush(emit);
+        let mut whole = std::mem::take(&mut self.taken);
+        let line = if whole.is_empty() {
+            line
+        } else {
+            whole.extend_from_slice(line);
+            &whole
+        };
+        let first = line[0];
         let h = text::parse(line, &mut self.year);
         self.active = true;
         self.stamped = h.ts.is_some();

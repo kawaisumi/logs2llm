@@ -1,6 +1,9 @@
 //! Compares how often each template occurs in a baseline and an incident log.
 
+mod length;
+
 use crate::{ranker, Level};
+pub use length::Length;
 use serde::Serialize;
 
 /// How a template changed from the baseline to the incident.

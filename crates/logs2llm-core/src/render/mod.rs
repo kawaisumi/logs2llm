@@ -249,8 +249,13 @@ impl Renderer<'_> {
             s.push_str(if r.events == 0 {
                 "No log events found.\n"
             } else if r.is_diff {
-                "No new or surging templates, none that dropped or disappeared, and no values that moved. \
-                 Not compared: which values occur, for fields with more than 8 of them.\n"
+                if r.volume.is_some() {
+                    "No new or surging templates, none that changed more than the rest, and no values that moved. \
+                     Not compared: which values occur, for fields with more than 8 of them.\n"
+                } else {
+                    "No new or surging templates, none that dropped or disappeared, and no values that moved. \
+                     Not compared: which values occur, for fields with more than 8 of them.\n"
+                }
             } else {
                 "No events at or above the requested level.\n"
             });
@@ -268,10 +273,16 @@ impl Renderer<'_> {
             let word = if b < a { "fell" } else { "rose" };
             notes.push(format!("Traffic {word}: {} -> {} events per hour ({}).", whole(a), whole(b), factor(a, b)));
         }
+        for (n, log) in r.far.iter().zip(["baseline", "incident log"]).filter(|f| r.is_diff && *f.0 > 0) {
+            let events = if *n == 1 { "event" } else { "events" };
+            notes
+                .push(format!("{n} {events} of the {log}, far from all others in time, did not count for its length."));
+        }
         let (before, now) = (r.baseline_events.max(1) as f64, r.events.max(1) as f64);
         if r.is_diff && !r.timed && before.max(now) >= 50.0 && (before / now).max(now / before) >= 3.0 {
             notes.push(
-                "The logs differ in size, and without times logs2llm cannot tell less traffic from a shorter log."
+                "The logs differ in size, and their times are missing or too close together, so logs2llm cannot tell \
+                 less traffic from a shorter log."
                     .into(),
             );
         }

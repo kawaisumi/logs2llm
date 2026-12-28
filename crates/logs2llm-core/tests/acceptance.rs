@@ -782,6 +782,54 @@ fn diff_sees_what_is_missing() {
     }
 }
 
+/// One line from another day must not turn into a statement about traffic.
+#[test]
+fn a_line_with_a_wrong_clock_does_not_change_the_traffic() {
+    let regions = ["us", "eu", "jp"];
+    let (full, few) = (shop(3600, 1, &regions, ""), shop(3600, 20, &regions, ""));
+    for odd in ["2026-05-01 15:00:00", "2026-05-02 11:00:00", "2026-04-30 01:00:00"] {
+        let with = |log: &str| {
+            let line = format!("{odd} INFO order placed region=us amount=7\n");
+            if odd < "2026-05" {
+                line + log
+            } else {
+                log.to_string() + &line
+            }
+        };
+        let out = render(&diff(&full, &with(&full)), 1000, Format::Text);
+        assert!(!out.contains("Traffic") && out.contains("1 event of the incident log, far from"), "{out}");
+        for (a, b) in [(with(&full), few.clone()), (full.clone(), with(&few)), (with(&full), with(&few))] {
+            let out = render(&diff(&a, &b), 1000, Format::Text);
+            assert!(out.contains("Traffic fell") && out.contains("DROP to 1/20"), "{odd}: {out}");
+        }
+    }
+}
+
+#[test]
+fn a_moment_is_too_short_to_compare() {
+    let now = format!("{} INFO order placed region=us amount=7\n", stamp(9)).repeat(60);
+    let r = diff(&shop(3600, 1, &["us", "eu"], ""), &now);
+    for format in [Format::Text, Format::Json] {
+        let out = render(&r, 1000, format);
+        assert!(!out.contains("infx") && !out.contains("\"ratio\": null") && !out.contains("SURGE"), "{out}");
+        assert!(out.contains("cannot tell"), "{out}");
+    }
+}
+
+/// Entries of one millisecond look like one message, and each can be an error.
+#[test]
+fn android_entries_of_one_millisecond_keep_their_level() {
+    for start in ["- ", "\"", "'", "<", "} ", "] ", ") "] {
+        let front = "05-01 10:00:00.123  1412  1460 E Shop: ";
+        let log = format!("{front}first thing\n{front}{start}payment down\n");
+        for min_level in [None, Some(Level::Error)] {
+            let r = analyze_with(log.as_bytes(), Config { min_level, ..Config::default() });
+            let t = r.templates.iter().find(|t| t.sample.contains("payment down")).expect(start);
+            assert!(t.level == Level::Error && t.first_seen.is_some(), "{t:?}");
+        }
+    }
+}
+
 /// Without times, a shorter log and less traffic look the same.
 #[test]
 fn diff_does_not_guess_about_traffic_without_times() {

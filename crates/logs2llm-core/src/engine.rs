@@ -92,8 +92,8 @@ pub struct Analyzer {
     errors: Hist,
     scale: Scale,
     range: (i64, i64),
-    /// First and last time in the baseline.
-    base_range: (i64, i64),
+    /// The time that each log covers.
+    lengths: [diff::Length; 2],
     last_ts: Option<i64>,
     levels: [u64; 7],
     events: [u64; 2],
@@ -228,6 +228,9 @@ pub struct Report {
     pub volume: Option<(f64, f64)>,
     /// For a diff: both logs have times, so their events per hour were compared.
     pub timed: bool,
+    /// For a diff: events of the baseline and of the incident whose time is so far
+    /// from all others that it did not count for the length of the log.
+    pub far: [u64; 2],
     /// For a diff: further templates that occurred fewer than ten times in the
     /// baseline and are absent from the incident.
     pub rare_gone: usize,
@@ -254,7 +257,7 @@ impl Analyzer {
             errors: [0; BUCKETS],
             scale: Scale::default(),
             range: (i64::MAX, i64::MIN),
-            base_range: (i64::MAX, i64::MIN),
+            lengths: Default::default(),
             last_ts: None,
             levels: [0; 7],
             events: [0; 2],
@@ -322,8 +325,8 @@ impl Analyzer {
         e.ts = self.last_ts.filter(|_| !stray);
         self.events[side as usize] += 1;
         let mut bucket = None;
-        if let (Side::Baseline, Some(ts)) = (side, e.ts) {
-            self.base_range = (self.base_range.0.min(ts), self.base_range.1.max(ts));
+        if let Some(ts) = e.ts {
+            self.lengths[side as usize].add(ts);
         }
         if side == Side::Incident {
             self.levels[e.level as usize] += 1;
@@ -705,15 +708,14 @@ impl Analyzer {
         fatal.map(|(s, _)| s.first).min().filter(|&at| at > late)
     }
 
-    fn report(self, is_diff: bool) -> Report {
+    fn report(mut self, is_diff: bool) -> Report {
         let total = self.events[1];
-        let span = |r: (i64, i64)| r.1.saturating_sub(r.0);
-        let spans = (span(self.base_range), span(self.range));
-        let timed = is_diff && self.base_range.0 < self.base_range.1 && self.range.0 <= self.range.1;
+        let [(before, far_before), (now, far_now)] = std::mem::take(&mut self.lengths).map(diff::Length::measure);
         // A few seconds say nothing about how long a log is.
-        let time = (timed && spans.0 >= 60_000).then_some(spans.1 as f64 / spans.0 as f64);
+        let timed = is_diff && before >= 60_000 && now >= 1000;
+        let time = timed.then_some(now as f64 / before as f64);
         let size = diff::size(self.stats.iter().map(|s| (s.count[0], s.count[1])), time);
-        let volume = if timed { diff::volume((self.events[0], spans.0), (total, spans.1)) } else { None };
+        let volume = if timed { diff::volume((self.events[0], before), (total, now)) } else { None };
         let mut rare_gone = 0;
         let active = match self.scale.width {
             0 => 0,
@@ -856,7 +858,8 @@ impl Analyzer {
             is_diff,
             onset,
             volume,
-            timed: time.is_some(),
+            timed,
+            far: [far_before, far_now],
             rare_gone,
             filtered: self.config.min_level.is_some(),
             original: kept.original.as_ref().filter(|_| !is_diff).map(|o| o.0.clone()),
