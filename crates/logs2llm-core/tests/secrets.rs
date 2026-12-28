@@ -101,6 +101,22 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
             log += &(1201..1800).map(|s| format!("{} ERROR down\n", at(s))).collect::<String>();
             log
         }),
+        ("laravel", format!("[2026-05-01 10:00:00] production.ERROR: {line}\n")),
+        ("redis", format!("1:M 01 May 2026 10:00:00.123 # {line}\n")),
+        ("android", format!("05-01 10:00:00.123  1412  1460 E ShopSvc: {line}\n").repeat(3)),
+        ("ruby logger", format!("E, [2026-05-01T10:00:00.123456 #41] ERROR -- : {line}\n")),
+        (".net console", format!("fail: Shop.Worker[0]\n      {line}\n")),
+        (
+            "mongodb",
+            format!(
+                "{{\"t\":{{\"$date\":\"2026-05-01T10:00:00.123+00:00\"}},\"s\":\"E\",\"msg\":\"x\",\"attr\":{{\"error\":{{\"errmsg\":{json}}},\"doc\":{json}}}}}\n"
+            ),
+        ),
+        (
+            "extra access log fields",
+            format!("10.0.0.1 - - [01/May/2026:10:00:00 +0000] \"GET /a HTTP/1.1\" 500 12 \"-\" \"curl\" {json} {line}\n"),
+        ),
+        ("envoy", format!("[2026-05-01T10:00:00.123Z] \"GET /a HTTP/1.1\" 503 UF {line} 0 1 2 \"{line}\"\n")),
         ("bad utf-8 nearby", format!("ERROR \u{FFFD}\u{0} {line}\n")),
     ]
 }
@@ -141,6 +157,35 @@ fn no_secret_reaches_any_output() {
                     leaks.push(format!("{name} in {place}"));
                     break;
                 }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{} leaks:\n{}", leaks.len(), leaks.join("\n"));
+}
+
+/// A diff also shows what only the baseline has: messages and values that are gone.
+#[test]
+fn a_diff_hides_the_secrets_of_the_baseline() {
+    let mut leaks = Vec::new();
+    for (name, text, secret) in cases() {
+        let line = text.replacen("@@", &secret, 1);
+        let json = serde_json::to_string(&line).unwrap();
+        let ok = "2026-05-01 10:00:00 INFO start\n2026-05-01 10:30:00 INFO tick region=eu\n".to_string();
+        let row = |v: &str| format!("{{\"level\":\"info\",\"msg\":\"x\",\"info\":{v}}}\n");
+        for (place, base, now) in [
+            ("message", format!("{ok}2026-05-01 10:10:00 INFO backup finished {line}\n"), ok.clone()),
+            ("value", (row(&json) + &row("\"a\"")).repeat(60), row("\"a\"").repeat(120)),
+            ("setting", format!("INFO pool size=50 {line}\n"), format!("INFO pool size=5 {line}\n")),
+        ] {
+            let mut a = Analyzer::new(Config::default());
+            a.feed_side(base.as_bytes(), Side::Baseline).unwrap();
+            a.feed_side(now.as_bytes(), Side::Incident).unwrap();
+            let r = a.finish_diff();
+            let options = RenderOptions { format: Format::Json, max_tokens: 100_000, source: "a.log".into() };
+            let out = format!("{r:?}{}", logs2llm_core::render(&r, &options));
+            assert!(place == "setting" || !r.templates.is_empty(), "{name} in {place}");
+            if secret.split([' ', '/', ':', '@']).filter(|p| p.len() >= 4).any(|p| out.contains(p)) {
+                leaks.push(format!("{name} in {place}"));
             }
         }
     }

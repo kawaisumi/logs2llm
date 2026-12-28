@@ -73,3 +73,9 @@ Name the test in the rule. Each rule below came from a real bug.
     by its growth, on one long line, for every notation of the grid in every place and for every kind of name with every end of a
     value (`kinds`, `ends`). A new place where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`.
     Scanning back to the start of a line counts as work that grows (see rule 7).
+20. **Never say "nothing" about something that was not looked at.** A clean report is a claim: "no errors" for a log whose levels
+    are unknown, "nothing changed" while traffic fell by 95%, an access log without its last fields. Recognize it, or say in the
+    report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
+    `access_logs_keep_their_extra_fields`, `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
+21. **Search before you split.** A secret and its name can end up in two fields, lines or values. Test each new way to take a line
+    apart in `secrets.rs::wrap` ("envoy", "android") and each new line front in `masking_grid.rs::FRAMES`.

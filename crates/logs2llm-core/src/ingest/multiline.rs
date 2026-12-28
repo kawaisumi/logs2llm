@@ -56,6 +56,8 @@ pub struct Grouper {
     exact: bool,
     /// The line of an access log entry, for its details.
     access: Vec<u8>,
+    /// The beginning of the last line, for messages that Android splits.
+    front: Vec<u8>,
     origin: Vec<u8>,
     place: Option<&'static str>,
     /// Origin of the line being read.
@@ -69,6 +71,8 @@ pub struct Grouper {
     /// Indentation of the line that opened a structure below the name of a secret, and
     /// how many lines it has so far.
     secret: Option<(usize, usize)>,
+    /// The message of the event is still to come, on the next line.
+    announced: bool,
     /// The last line that was only a file name. Linters list findings below it.
     listed: Vec<u8>,
 }
@@ -91,6 +95,7 @@ impl Grouper {
             blank: false,
             exact: false,
             access: Vec::new(),
+            front: Vec::new(),
             origin: Vec::new(),
             place: None,
             now: Vec::new(),
@@ -100,6 +105,7 @@ impl Grouper {
             ansi: Vec::new(),
             before: Vec::new(),
             secret: None,
+            announced: false,
             listed: Vec::new(),
         }
     }
@@ -121,8 +127,12 @@ impl Grouper {
         }
         let (line, outer) = collector_stamp(line, &mut self.year);
         if !(line.first() == Some(&b'{') && self.push_json(line, emit)) {
-            let line = shorten(line, self.redact);
-            self.push_text(&line, outer, emit);
+            let same = text::same_message(&self.front, line);
+            let text = &line[same.unwrap_or(0)..];
+            self.front.clear();
+            self.front.extend_from_slice(&line[..line.len().min(240)]);
+            let line = shorten(text, self.redact);
+            self.push_text(&line, same.is_some(), outer, emit);
         }
         self.ansi = ansi;
     }
@@ -172,6 +182,7 @@ impl Grouper {
             origin: self.place.map(|p| (p, &self.origin[..])),
             fields: &fields[..n],
             inline,
+            access: (!inline).then_some(&self.access[..]),
             ts: self.ts,
             zoned: self.zoned,
             level,
@@ -198,7 +209,7 @@ impl Grouper {
         }
     }
 
-    fn push_text(&mut self, line: &[u8], outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
+    fn push_text(&mut self, line: &[u8], goes_on: bool, outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
         if !self.redact {
             return self.push_line(line, outer_ts, emit);
         }
@@ -206,6 +217,9 @@ impl Grouper {
         // are joined to their event and searched together with it.
         let mut before = std::mem::take(&mut self.before);
         let mut clean = None;
+        if goes_on {
+            before.drain(..text::android_text(&before).unwrap_or(0));
+        }
         let near = line.len() <= 2000 && line.first().is_some_and(|&b| b > b' ') && !before.is_empty();
         if near && redact::may_continue(&before, line) && !opens_key(&before) {
             let h = text::parse(line, &mut { 2000 });
@@ -239,6 +253,12 @@ impl Grouper {
         // The common case first: a line that starts like a normal log line.
         let first = line[0];
         let quick = first.is_ascii_digit() && self.trace == Trace::None;
+        if std::mem::take(&mut self.announced) && self.active && !blank && line.starts_with(b"    ") {
+            // One message must not differ from another only in its second line.
+            self.head.push(b' ');
+            self.head.extend_from_slice(line.trim_ascii_start());
+            return;
+        }
         if self.active && self.in_secret(line) {
             self.append(line);
             return;
@@ -295,7 +315,15 @@ impl Grouper {
                 self.head.extend_from_slice(part);
             }
             self.exact = h.level >= Level::Warn;
-            self.access.extend_from_slice(line);
+            // Telling fields apart can part a secret from its name, so the line is
+            // searched first, unless its fields are only numbers and addresses.
+            let mut words = false;
+            if self.redact {
+                let harmless = |b: &u8| b.is_ascii_digit() || matches!(b, b'.' | b':' | b'-' | b'"');
+                text::access_fields(line, |k, v| words |= k != b"client" && !v.iter().all(harmless));
+            }
+            let clean = if words { redact::redact_line(line) } else { Cow::Borrowed(line) };
+            self.access.extend_from_slice(&clean);
         } else {
             let msg = &line[h.msg..];
             let msg = if msg.is_empty() { line } else { msg };
@@ -311,6 +339,7 @@ impl Grouper {
             self.head.extend_from_slice(msg);
         }
         self.trace = opens_trace(&self.head);
+        self.announced = text::dotnet_header(line).is_some();
         self.secret = (self.redact && redact::opens_structure(line)).then(|| (indent(line), 0));
     }
 
@@ -458,6 +487,8 @@ impl Grouper {
         struct Fields<'a> {
             msg: Option<(u8, &'a [u8])>,
             level: Option<&'a [u8]>,
+            letter: Option<&'a [u8]>,
+            attr: Option<&'a [u8]>,
             ts: Option<&'a [u8]>,
             err: Option<&'a [u8]>,
             stack: Option<&'a [u8]>,
@@ -480,16 +511,21 @@ impl Grouper {
                 b"level" | b"lvl" | b"severity" | b"loglevel" | b"levelname" | b"log.level" | b"@l" | b"level_name"
                 | b"Level" | b"severity_text" => f.level = Some(v),
                 b"timestamp" | b"ts" | b"time" | b"@timestamp" | b"@t" | b"datetime" | b"date" | b"t" => f.ts = Some(v),
+                b"s" if v.len() <= 4 => f.letter = Some(v),
                 b"err" | b"error" | b"exception" | b"exc" | b"@x" | b"error.message" => f.err = Some(v),
                 b"stack" | b"stack_trace" | b"stacktrace" | b"exc_info" | b"traceback" | b"error.stack_trace"
                 | b"error.stack" | b"stackTrace" | b"exc_text" => f.stack = Some(v),
                 b"status" | b"statusCode" | b"status_code" | b"http_status" => f.status = Some(v),
                 _ if text::tracks_one_event(k) => {}
-                _ if n < fields.len() && v.len() <= 240 && k.len() <= MAX_KEY => {
-                    fields[n] = (k, v);
-                    n += 1;
+                _ => {
+                    if k == b"attr" && v[0] == b'{' {
+                        f.attr = Some(v);
+                    }
+                    if n < fields.len() && v.len() <= 240 && k.len() <= MAX_KEY {
+                        fields[n] = (k, v);
+                        n += 1;
+                    }
                 }
-                _ => {}
             }
         });
         if fields[..n].iter().any(|f| redact::is_value(f.0)) && redact::names_secret(line) {
@@ -497,6 +533,24 @@ impl Grouper {
         }
         if !complete && f.msg.is_none() && f.level.is_none() {
             return false;
+        }
+        // MongoDB: {"t":{"$date":"..."},"s":"E","msg":"...","attr":{"error":...}}
+        let mongo = f.ts.filter(|raw| raw[0] == b'{').and_then(|raw| {
+            let mut date = None;
+            json::scan_object(raw, |k, v| date = date.or((k == b"$date").then_some(v)));
+            date
+        });
+        if mongo.is_some() {
+            f.ts = mongo;
+            f.err = f.err.or_else(|| {
+                let mut found = None;
+                json::scan_object(f.attr?, |k, v| {
+                    if matches!(k, b"error" | b"err" | b"errmsg" | b"reason") && v.len() > 2 {
+                        found = found.or(Some(v));
+                    }
+                });
+                found
+            });
         }
         let ts = f.ts.and_then(|raw| {
             let v = json::decode(raw);
@@ -511,7 +565,7 @@ impl Grouper {
             for l in inner.strip_suffix(b"\n").unwrap_or(&inner).split(|&b| b == b'\n') {
                 let l = lines::strip_ansi(l, &mut ansi);
                 if !(l.first() == Some(&b'{') && !l.starts_with(b"{\"log\":") && self.push_json(l, emit)) {
-                    self.push_text(&shorten(l, self.redact), ts, emit);
+                    self.push_text(&shorten(l, self.redact), false, ts, emit);
                 }
             }
             return true;
@@ -521,7 +575,16 @@ impl Grouper {
             self.flush(emit);
         }
 
-        let mut level = f.level.and_then(|raw| {
+        let letter = f.letter.filter(|_| mongo.is_some()).and_then(|raw| match json::unquote(raw) {
+            [b'F'] => Some(Level::Fatal),
+            [b'E'] => Some(Level::Error),
+            [b'W'] => Some(Level::Warn),
+            [b'I'] => Some(Level::Info),
+            [b'D', ..] => Some(Level::Debug),
+            _ => None,
+        });
+        let mut level = letter.or_else(|| {
+            let raw = f.level?;
             let v = json::decode(raw);
             Level::from_word(&v).or_else(|| std::str::from_utf8(&v).ok()?.parse().ok().and_then(Level::from_number))
         });
@@ -535,8 +598,8 @@ impl Grouper {
             if raw[0] == b'{' {
                 let (mut ty, mut m) = (None, None);
                 json::scan_object(raw, |k, v| match k {
-                    b"type" | b"name" | b"class" | b"code" | b"kind" if ty.is_none() => ty = Some(v),
-                    b"message" | b"msg" => m = Some(v),
+                    b"type" | b"name" | b"class" | b"code" | b"codeName" | b"kind" if ty.is_none() => ty = Some(v),
+                    b"message" | b"msg" | b"errmsg" => m = Some(v),
                     b"stack" | b"stack_trace" | b"stacktrace" | b"trace" if v[0] == b'"' => {
                         stack = Some(json::decode(v))
                     }
@@ -611,6 +674,7 @@ impl Grouper {
             ts,
             zoned,
             inline: false,
+            access: None,
             level,
             head: &shorten(head, self.redact),
             body: &shorten(&body, self.redact),
@@ -680,6 +744,9 @@ fn strip_stamp<'a>(line: &'a [u8], year: &mut i32) -> &'a [u8] {
                 if let Some(r) = rest.strip_prefix(cri) {
                     return if r.is_empty() { line } else { r };
                 }
+            }
+            if let Some((_, _, message)) = text::logcat(rest) {
+                rest = &rest[message..];
             }
             rest = rest.strip_prefix(b"]").unwrap_or(rest);
             rest = rest.strip_prefix(b" ").unwrap_or(rest);

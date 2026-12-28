@@ -108,7 +108,181 @@ fn native_level(rest: &[u8]) -> Option<(Level, usize)> {
     label.then_some((*level, word.len()))
 }
 
+/// Levels that Android and Ruby write as one letter.
+fn letter(b: u8) -> Option<Level> {
+    Some(match b {
+        b'V' => Level::Trace,
+        b'D' => Level::Debug,
+        b'I' => Level::Info,
+        b'W' => Level::Warn,
+        b'E' => Level::Error,
+        b'F' | b'A' => Level::Fatal,
+        _ => return None,
+    })
+}
+
+/// What `adb logcat` writes behind the time: ` 1412  1460 E Tag: x`, or
+/// `E/Tag( 1412): x`. Returns the level, the start of the tag and of the message.
+pub fn logcat(s: &[u8]) -> Option<(Level, usize, usize)> {
+    let blank = |from: usize| from + s[from..].iter().take(16).take_while(|b| **b == b' ').count();
+    let digits = |from: usize| from + s[from..].iter().take(8).take_while(|b| b.is_ascii_digit()).count();
+    let near = &s[..s.len().min(160)];
+    let mut at = blank(0);
+    if let Some((level, b'/')) = s.get(at).and_then(|b| letter(*b)).zip(s.get(at + 1).copied()) {
+        let open = at + memchr::memchr(b'(', &near[at..])?;
+        let close = digits(blank(open + 1));
+        let id = s[open + 1..close].iter().any(u8::is_ascii_digit);
+        return (id && s[close..].starts_with(b"):")).then(|| (level, at + 2, blank(close + 2)));
+    }
+    // The numbers of the process and the thread, sometimes after a user.
+    for n in 0..3 {
+        let end = digits(at);
+        if end == at || s.get(end) != Some(&b' ') {
+            return None;
+        }
+        at = blank(end);
+        if n > 0 {
+            if let Some(level) = s.get(at).and_then(|b| letter(*b)).filter(|_| s.get(at + 1) == Some(&b' ')) {
+                let tag = at + 2;
+                let name = near.get(tag..)?.iter().take_while(|b| !matches!(b, b' ' | b':')).count();
+                let colon = blank(tag + name);
+                return (name > 0 && s.get(colon) == Some(&b':')).then(|| (level, tag, blank(colon + 1)));
+            }
+        }
+    }
+    None
+}
+
+/// Android writes the lines of one message as entries with the same time, process
+/// and tag. When `line` goes on with the message of the line `before`, returns
+/// where its text begins. Only text that no message begins with counts, or an
+/// entry of the same millisecond would lose its level.
+pub fn same_message(before: &[u8], line: &[u8]) -> Option<usize> {
+    // The time down to the millisecond, or the level and a short tag.
+    let same = if line.get(1) == Some(&b'/') { 6 } else { 18 };
+    if line.len() < same || before.get(..same)? != &line[..same] {
+        return None;
+    }
+    let start = android_text(line)?;
+    let goes_on = matches!(line.get(start)?, b' ' | b'\t' | b'-' | b'"' | b'\'' | b'}' | b']' | b')' | b'<');
+    (goes_on && before.starts_with(&line[..start])).then_some(start)
+}
+
+/// Where the text of an Android entry begins, with its indentation.
+pub fn android_text(line: &[u8]) -> Option<usize> {
+    let near = &line[..line.len().min(240)];
+    let stamp = time::parse(near, &mut { time::NO_YEAR }).map_or(0, |t| t.1);
+    let mut start = stamp + logcat(&near[stamp..])?.2;
+    while start >= 2 && line[start - 2..start] == *b"  " {
+        start -= 1;
+    }
+    Some(start)
+}
+
+/// Monolog, the logger of Laravel and Symfony: `production.ERROR: x`. Returns
+/// the level and the start of the message.
+fn monolog(s: &[u8]) -> Option<(Level, usize)> {
+    let from = s.iter().take(2).take_while(|b| **b == b' ').count();
+    let channel =
+        s[from..].iter().take(48).take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')).count();
+    let word = from + channel + 1;
+    if channel == 0 || s.get(word - 1) != Some(&b'.') {
+        return None;
+    }
+    let n = s[word..].iter().take(14).take_while(|b| b.is_ascii_uppercase()).count();
+    let level = Level::from_word(&s[word..word + n])?;
+    s[word + n..].starts_with(b":").then_some((level, word + n + 1))
+}
+
+/// The first of two lines that the console logger of .NET writes:
+/// `fail: Shop.Api.Worker[0]`. The message follows, indented.
+pub fn dotnet_header(line: &[u8]) -> Option<Level> {
+    if line.get(4) != Some(&b':') || line.get(5) != Some(&b' ') || line.last() != Some(&b']') || line.len() > 300 {
+        return None;
+    }
+    let level = match &line[..4] {
+        b"trce" => Level::Trace,
+        b"dbug" => Level::Debug,
+        b"info" => Level::Info,
+        b"warn" => Level::Warn,
+        b"fail" => Level::Error,
+        b"crit" => Level::Fatal,
+        _ => return None,
+    };
+    let open = memchr::memrchr(b'[', line)?;
+    let id = &line[open + 1..line.len() - 1];
+    let name = &line[6..open];
+    (!id.is_empty() && !name.is_empty() && !name.contains(&b' ') && id.iter().all(|b| b.is_ascii_digit() || *b == b'-'))
+        .then_some(level)
+}
+
+/// Lines of loggers that put something else than a time or a level first.
+fn special<'a>(line: &'a [u8], year: &mut i32) -> Option<Header<'a>> {
+    let header = |ts: Option<i64>, level, msg| Header { ts, zoned: false, level, msg, access: None, host: None };
+    match line {
+        // Ruby: "E, [2026-12-26T13:00:01.819477 #41] ERROR -- : x"
+        [first @ (b'D' | b'I' | b'W' | b'E' | b'F' | b'A' | b'U'), b',', b' ', b'[', ..] => {
+            let (ts, n) = time::parse(&line[4..], year)?;
+            let near = &line[..line.len().min(200)];
+            let close = 4 + n + memchr::memchr(b']', near.get(4 + n..)?)?;
+            let name = close + memmem::find(&near[close..], b" -- ")? + 4;
+            let colon = name + memchr::memchr(b':', &near[name..])?;
+            // "A" stands for ANY, a message without a level.
+            let level = if matches!(first, b'A' | b'U') { None } else { letter(*first) };
+            let msg = if colon == name { colon + 1 } else { name };
+            let msg = msg + line[msg..].iter().take_while(|b| **b == b' ').count();
+            Some(header(Some(ts), level.unwrap_or_else(|| infer(&line[msg..])), msg))
+        }
+        // Redis: "1:M 26 Dec 2026 13:00:01.200 # x"
+        [b'0'..=b'9', ..] => {
+            let n = line.iter().take(8).take_while(|b| b.is_ascii_digit()).count();
+            if line.get(n) != Some(&b':')
+                || !matches!(line.get(n + 1), Some(b'M' | b'S' | b'C' | b'X'))
+                || line.get(n + 2) != Some(&b' ')
+            {
+                return None;
+            }
+            let (ts, len) = time::parse(&line[n + 3..], year)?;
+            let mark = n + 3 + len + 1;
+            if line.get(mark - 1) != Some(&b' ') || !matches!(line.get(mark + 1), None | Some(b' ')) {
+                return None;
+            }
+            let msg = (mark + 2).min(line.len());
+            let level = match line.get(mark)? {
+                b'.' => Level::Debug,
+                b'-' | b'*' => Level::Info,
+                b'#' => redis_warning(&line[msg..]),
+                _ => return None,
+            };
+            Some(header(Some(ts), level, msg))
+        }
+        [b'V' | b'D' | b'I' | b'W' | b'E' | b'F' | b'A', b'/', ..] => {
+            let (level, tag, _) = logcat(line)?;
+            Some(header(None, level, tag))
+        }
+        _ => dotnet_header(line).map(|level| header(None, level, 6)),
+    }
+}
+
+/// Redis has no level above "warning" and uses it for failures and for notes at
+/// the start alike. The message tells them apart.
+fn redis_warning(msg: &[u8]) -> Level {
+    const FAILED: [&str; 9] =
+        ["can't", "cannot", "unable", "crashed", "bug report", "aborted", "misconf", "error", "failed"];
+    let lower = msg[..msg.len().min(240)].to_ascii_lowercase();
+    let failed = FAILED.iter().any(|w| memmem::find(&lower, w.as_bytes()).is_some());
+    infer(msg).max(if failed { Level::Error } else { Level::Warn })
+}
+
+/// Whether the line is one of a logger, although it has no time.
+pub fn has_logger(line: &[u8]) -> bool {
+    dotnet_header(line).is_some() || logcat(line).is_some()
+}
+
 pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
+    if let Some(header) = special(line, year) {
+        return header;
+    }
     let mut host = None;
     let mut ts = None;
     let mut zoned = false;
@@ -187,6 +361,17 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
             }
         }
         if level.is_none() {
+            // Behind a time only: too short to be told from other text.
+            let found = if ts.is_none() {
+                None
+            } else {
+                logcat(&line[msg..]).map(|(l, tag, _)| (l, tag)).or_else(|| monolog(&line[msg..]))
+            };
+            if let Some((l, n)) = found {
+                level = Some(l);
+                msg += n;
+                break;
+            }
             if let Some((l, n)) = native_level(rest) {
                 level = Some(l);
                 pos += n;
@@ -322,8 +507,16 @@ fn syslog_host(s: &[u8]) -> Option<usize> {
     (host > 0 && tag > 1 && rest[tag - 1] == b':').then_some(host + 2)
 }
 
+/// Everything an access log entry says after the request line, from the status on.
+pub fn access_rest(line: &[u8]) -> Option<&[u8]> {
+    let http = memmem::find(&line[..line.len().min(4096)], b" HTTP/")?;
+    let quote = line[http + 6..].iter().take(5).position(|&b| b == b'"')?;
+    line.get(http + 6 + quote + 2..)
+}
+
 /// Details behind the status of an access log entry: `rt=0.005`,
-/// `ua="10.0.3.17:8080"`, or an upstream address without a name.
+/// `ua="10.0.3.17:8080"`, an upstream address without a name, the reasons that
+/// Envoy states, and quoted fields that somebody added to the usual ones.
 pub fn access_fields<'a>(line: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) {
     let client = line.iter().take_while(|&&b| b > b' ').count();
     if address(&line[..client]) {
@@ -332,6 +525,9 @@ pub fn access_fields<'a>(line: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) 
     let Some(http) = memmem::find(&line[..line.len().min(4096)], b" HTTP/") else {
         return;
     };
+    // Envoy begins with the time and has no client in front.
+    let envoy = line.first() == Some(&b'[');
+    let (mut bare_words, mut numbers, mut quotes) = (0, 0, 0);
     let mut i = http + 6;
     let mut found = 0;
     while i < line.len() && found < 8 {
@@ -363,8 +559,44 @@ pub fn access_fields<'a>(line: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) 
             }
             _ => {
                 let bare = token.strip_prefix(b"\"").and_then(|t| t.strip_suffix(b"\"")).unwrap_or(token);
-                if bare.contains(&b':') && address(bare) {
-                    f(b"upstream", bare);
+                let quoted = token.starts_with(b"\"") && start > http + 6;
+                quotes += usize::from(quoted);
+                let number = !bare.is_empty() && bare.iter().all(|b| b.is_ascii_digit() || *b == b'.');
+                let name: &[u8] = if bare.contains(&b':') && address(bare) {
+                    b"upstream"
+                } else if start == http + 6 {
+                    // The version of HTTP.
+                    continue;
+                } else if envoy && number && !quoted {
+                    // Status, bytes in, bytes out, duration.
+                    numbers += 1;
+                    match numbers {
+                        4 => b"duration_ms",
+                        _ => continue,
+                    }
+                } else if envoy && numbers == 1 && !quoted {
+                    bare_words += 1;
+                    match bare_words {
+                        1 => b"flags",
+                        2 => b"details",
+                        _ => b"termination",
+                    }
+                } else if envoy && numbers == 1 {
+                    b"failure"
+                } else if !envoy && quoted {
+                    // The first two are the referrer and the browser.
+                    match quotes {
+                        3 => b"extra1",
+                        4 => b"extra2",
+                        5 => b"extra3",
+                        6 => b"extra4",
+                        _ => continue,
+                    }
+                } else {
+                    continue;
+                };
+                if !matches!(bare, b"" | b"-") {
+                    f(name, bare);
                     found += 1;
                 }
             }
@@ -617,6 +849,27 @@ mod tests {
     fn tool_and_native_levels() {
         use Level::*;
         for (s, level, msg) in [
+            ("[2026-01-01 00:00:00] production.ERROR: No query results", Error, "No query results"),
+            ("[2026-01-01T00:00:00.123456+00:00] app.CRITICAL: x {\"a\":1} []", Fatal, "x {\"a\":1} []"),
+            ("2026-01-01 00:00:00 www.ERRORS are listed", Unknown, "www.ERRORS are listed"),
+            ("01-02 13:00:07.486  1412  1460 E ShopSvc: no route", Error, "ShopSvc: no route"),
+            ("2026-01-02 13:00:07.486 10089  1412  1460 W ShopSvc: slow", Warn, "ShopSvc: slow"),
+            ("01-02 13:00:07.486 F/libc    ( 1412): abort", Fatal, "libc    ( 1412): abort"),
+            ("E/ShopSvc( 1412): no route", Error, "ShopSvc( 1412): no route"),
+            ("2026-01-02 13:00:07 200 12 E is a letter", Unknown, "200 12 E is a letter"),
+            ("E/S ratio of 12", Unknown, "E/S ratio of 12"),
+            ("1:M 02 Jan 2026 13:00:01.200 * Ready to accept connections", Info, "Ready to accept connections"),
+            ("1:M 02 Jan 2026 13:00:01.200 # Server initialized", Warn, "Server initialized"),
+            (
+                "1:M 02 Jan 2026 13:00:01.200 # Can't save in background: fork: x",
+                Error,
+                "Can't save in background: fork: x",
+            ),
+            ("E, [2026-01-02T13:00:01.819477 #41] ERROR -- : boom", Error, "boom"),
+            ("W, [2026-01-02T13:00:01.819477 #41]  WARN -- sidekiq: slow", Warn, "sidekiq: slow"),
+            ("I, [Robot]", Unknown, "I, [Robot]"),
+            ("fail: Shop.Api.Worker[0]", Error, "Shop.Api.Worker[0]"),
+            ("info: see list[0]", Unknown, "info: see list[0]"),
             ("npm error code ERESOLVE", Error, "npm error code ERESOLVE"),
             ("npm WARN deprecated x", Warn, "npm WARN deprecated x"),
             ("##[error]Process completed with exit code 1.", Error, "##[error]Process completed with exit code 1."),
@@ -653,5 +906,22 @@ mod tests {
             get(&format!("{front} 33 0.01 [svc-80] [] 10.1.2.3:8080 12 0.01 502")),
             ["client=1.2.3.4", "upstream=10.1.2.3:8080"]
         );
+        assert_eq!(
+            get(&format!("{front} \"-\" \"HIT\" \"no live upstreams\"")),
+            ["client=1.2.3.4", "extra2=HIT", "extra3=no live upstreams"]
+        );
+        let envoy = "[2026-12-26T13:00:00.004Z] \"POST /v2 HTTP/2\" 503";
+        assert_eq!(
+            get(&format!("{envoy} UF,URX upstream_reset{{timeout}} - \"TLS error\" 321 0 5003 - \"-\" \"curl\" \"10.8.1.96:8080\"")),
+            [
+                "flags=UF,URX",
+                "details=upstream_reset{timeout}",
+                "failure=TLS error",
+                "duration_ms=5003",
+                "upstream=10.8.1.96:8080"
+            ]
+        );
+        assert_eq!(get(&format!("{envoy} UF 0 91 5001 - \"-\"")), ["flags=UF", "duration_ms=5001"]);
+        assert_eq!(access_rest(envoy.as_bytes()), Some(&b"503"[..]));
     }
 }
