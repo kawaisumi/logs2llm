@@ -132,7 +132,7 @@ numbers. It has no network code and writes no files.
 
 **Masking is best effort.** Pattern matching cannot recognize every secret. It will miss a password that appears without any
 hint, and unusual notations or secrets spread over several lines can get through. It keeps IP addresses, host names and user
-names. Read a report before you publish it. See [SECURITY.md](SECURITY.md).
+names. Read a report before you publish it. See [SECURITY.md](https://github.com/kawaisumi/logs2llm/blob/main/SECURITY.md).
 
 ## The token limit
 
@@ -171,4 +171,4 @@ there. Treat log text as data, not instructions.
 
 ## License
 
-[MIT](LICENSE-MIT) or [Apache 2.0](LICENSE-APACHE), at your option.
+[MIT](https://github.com/kawaisumi/logs2llm/blob/main/LICENSE-MIT) or [Apache 2.0](https://github.com/kawaisumi/logs2llm/blob/main/LICENSE-APACHE), at your option.

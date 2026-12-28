@@ -11,6 +11,24 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Only the commits that this push or pull request adds (CLAUDE.md, rule 23).
+  authors:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          # After a rewritten history the old tip is gone, and then every commit is checked.
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            scripts/check-authors.sh "$BASE..$TIP"
+          else
+            scripts/check-authors.sh "$TIP"
+          fi
+
   lint:
     runs-on: ubuntu-latest
     steps:

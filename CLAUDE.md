@@ -14,6 +14,7 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo build --release --workspace && cargo build --release -p logs2llm-core --example gen_log && scripts/bench.py
+scripts/check-authors.sh origin/main..HEAD   # after committing, before pushing
 ```
 
 CI runs the same commands. Do not weaken, skip or loosen a test to make it pass.
@@ -89,3 +90,7 @@ Name the test in the rule. Each rule below came from a real bug.
     every gap, by a wrong clock or a real outage: `acceptance.rs::diff_never_hides_a_gap`,
     `a_line_with_a_wrong_clock_does_not_change_the_traffic`. When the times or the text allow two readings, report both.
     Run every script of past attack tests on the old and the new build before pushing.
+23. **The owner is the author of every commit, the assistant only a co-author.** Before committing, set
+    `user.name` to `kawaisumi` and `user.email` to `83573578+kawaisumi@users.noreply.github.com`, and end the message with
+    `Co-Authored-By: Claude ...`. The default of a cloud session is the assistant as author, which left the owner out of
+    17 commits. Test: the CI job `authors` (`scripts/check-authors.sh`).
