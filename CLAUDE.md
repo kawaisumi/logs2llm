@@ -76,6 +76,8 @@ Name the test in the rule. Each rule below came from a real bug.
 20. **Never say "nothing" about something that was not looked at.** A clean report is a claim: "no errors" for a log whose levels
     are unknown, "nothing changed" while traffic fell by 95%, an access log without its last fields. Recognize it, or say in the
     report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
-    `access_logs_keep_their_extra_fields`, `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
+    `android_entries_of_one_millisecond_keep_their_level`, `access_logs_keep_their_extra_fields`, `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
+    The same holds for "traffic fell": one line with a wrong clock must not decide it (`diff::Length`). Test:
+    `acceptance.rs::a_line_with_a_wrong_clock_does_not_change_the_traffic`.
 21. **Search before you split.** A secret and its name can end up in two fields, lines or values. Test each new way to take a line
     apart in `secrets.rs::wrap` ("envoy", "android") and each new line front in `masking_grid.rs::FRAMES`.

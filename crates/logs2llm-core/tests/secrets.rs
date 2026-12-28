@@ -10,6 +10,7 @@ fn cases() -> Vec<(&'static str, &'static str, String)> {
     let r = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z";
     vec![
         ("password", "login failed password=@@", "hunter2-Zq".into()),
+        ("name and value in a list", "\"password\", \"@@\"", "hunter2-Zq".into()),
         ("quoted password", r#"config {"db": {"password": "@@"}}"#, "orchid velvet tango".into()),
         ("escaped json", r#"body {\"client_secret\":\"@@\"}"#, "qwertzuiop".into()),
         ("env", "env: AWS_SECRET_ACCESS_KEY=@@ REGION=x", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into()),
@@ -106,6 +107,7 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
         ("android", format!("05-01 10:00:00.123  1412  1460 E ShopSvc: {line}\n").repeat(3)),
         ("ruby logger", format!("E, [2026-05-01T10:00:00.123456 #41] ERROR -- : {line}\n")),
         (".net console", format!("fail: Shop.Worker[0]\n      {line}\n")),
+        (".net console, secret logger", format!("fail: Auth.Token[0]\n      {line}\n")),
         (
             "mongodb",
             format!(
