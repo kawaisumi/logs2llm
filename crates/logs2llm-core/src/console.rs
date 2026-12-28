@@ -188,10 +188,10 @@ impl Keeper {
         &own[text::same_message(before, own).unwrap_or(0)..]
     }
 
-    /// Line `i` without the time and tag of an Android entry as well.
+    /// Line `i` without its time, level and logger as well.
     fn message(&self, i: usize) -> &[u8] {
         let line = self.bare(i);
-        &line[text::android_text(line).unwrap_or(0)..]
+        &line[text::own_text(line)..]
     }
 
     /// Finds the lines around each line that may complete a secret. A line with

@@ -138,7 +138,7 @@ impl Grouper {
             self.front.clear();
             self.front.extend_from_slice(&line[..line.len().min(240)]);
             let line = shorten(text, self.redact);
-            self.push_text(&line, same.is_some(), outer, emit);
+            self.push_text(&line, outer, emit);
         }
         self.ansi = ansi;
     }
@@ -215,7 +215,7 @@ impl Grouper {
         }
     }
 
-    fn push_text(&mut self, line: &[u8], goes_on: bool, outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
+    fn push_text(&mut self, line: &[u8], outer_ts: Option<i64>, emit: &mut impl FnMut(Event)) {
         if !self.redact {
             return self.push_line(line, outer_ts, emit);
         }
@@ -223,11 +223,9 @@ impl Grouper {
         // are joined to their event and searched together with it.
         let mut before = std::mem::take(&mut self.before);
         let mut clean = None;
-        if goes_on {
-            before.drain(..text::android_text(&before).unwrap_or(0));
-        }
         let near = line.len() <= 2000 && line.first().is_some_and(|&b| b > b' ') && !before.is_empty();
         if near && redact::may_continue(&before, line) && !opens_key(&before) {
+            before.drain(..text::own_text(&before));
             let h = text::parse(line, &mut { 2000 });
             if h.ts.is_none() && h.msg == 0 && h.access.is_none() {
                 clean = redact::redact_lines(&[&before, line]).pop().filter(|c| c != line);
@@ -261,11 +259,11 @@ impl Grouper {
         let quick = first.is_ascii_digit() && self.trace == Trace::None;
         if std::mem::take(&mut self.announced) && self.active && !blank && line.starts_with(b"    ") {
             // One message must not differ from another only in its second line.
-            // Searched alone, as the name of the logger can look like the name of a secret.
-            let text = line.trim_ascii_start();
-            let clean = if self.redact { redact::redact_line(text) } else { Cow::Borrowed(text) };
             self.head.push(b' ');
-            self.head.extend_from_slice(&clean);
+            self.head.extend_from_slice(line.trim_ascii_start());
+            if self.redact && redact::opens_structure(line) {
+                self.secret = Some((indent(line), 0));
+            }
             return;
         }
         if self.active && self.in_secret(line) {
@@ -582,7 +580,7 @@ impl Grouper {
             for l in inner.strip_suffix(b"\n").unwrap_or(&inner).split(|&b| b == b'\n') {
                 let l = lines::strip_ansi(l, &mut ansi);
                 if !(l.first() == Some(&b'{') && !l.starts_with(b"{\"log\":") && self.push_json(l, emit)) {
-                    self.push_text(&shorten(l, self.redact), false, ts, emit);
+                    self.push_text(&shorten(l, self.redact), ts, emit);
                 }
             }
             return true;

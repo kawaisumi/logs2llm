@@ -3,7 +3,7 @@
 mod length;
 
 use crate::{ranker, Level};
-pub use length::Length;
+pub use length::{Cover, Far, Length};
 use serde::Serialize;
 
 /// How a template changed from the baseline to the incident.

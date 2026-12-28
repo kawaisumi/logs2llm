@@ -216,6 +216,34 @@ pub fn dotnet_header(line: &[u8]) -> Option<Level> {
         .then_some(level)
 }
 
+/// Where a message begins behind the name of a logger: `ShopSvc: - name: x`, when
+/// it is a list, or `Shop.Worker[0] x`. Zero when there is none.
+pub fn message_start(head: &[u8]) -> usize {
+    let near = &head[..head.len().min(302)];
+    let logger = near.iter().take_while(|b| **b != b' ').count();
+    if near[..logger].ends_with(b"]") {
+        let id = near[..logger - 1].iter().rev().take_while(|b| b.is_ascii_digit()).count();
+        if id > 0 && near[..logger - 1 - id].ends_with(b"[") {
+            return (logger + 1).min(near.len());
+        }
+    }
+    memmem::find(&near[..near.len().min(100)], b": - ").map_or(0, |p| p + 2)
+}
+
+/// Where the text of a line begins behind everything that its writer put in
+/// front, so that a secret below it is found as if nothing were in front.
+pub fn own_text(line: &[u8]) -> usize {
+    if dotnet_header(line).is_some() {
+        return line.len();
+    }
+    if let Some(start) = android_text(line) {
+        return start;
+    }
+    // Indentation belongs to the text.
+    let start = if line.first().is_some_and(|b| *b > b' ') { parse(line, &mut { time::NO_YEAR }).msg } else { 0 };
+    start + message_start(&line[start..])
+}
+
 /// Lines of loggers that put something else than a time or a level first.
 fn special<'a>(line: &'a [u8], year: &mut i32) -> Option<Header<'a>> {
     let header = |ts: Option<i64>, level, msg| Header { ts, zoned: false, level, msg, access: None, host: None };

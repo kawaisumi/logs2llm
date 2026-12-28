@@ -494,6 +494,55 @@ fn every_layout_in_every_report() {
     fail_on(leaks, n);
 }
 
+/// How a log writer begins an entry. What follows the first line of a message has
+/// nothing in front, or as many spaces as the second value says.
+const WRITERS: &[(&str, usize)] = &[
+    ("2026-05-01 10:00:00 ERROR ", 0),
+    ("2026-05-01T10:00:00.123Z ERROR shop::svc: ", 0),
+    ("2026-05-01 10:00:00,123 - shop - ERROR - ", 0),
+    ("ERROR:shop.svc:", 0),
+    ("ERROR ", 0),
+    ("[2026-05-01 10:00:00] production.ERROR: ", 0),
+    ("[2026-05-01T10:00:00,123][ERROR][o.e.x.Svc     ] [node-1] ", 0),
+    ("[2026-05-01 10:00:00,123: ERROR/MainProcess] ", 0),
+    ("E, [2026-05-01T10:00:00.123456 #41] ERROR -- : ", 0),
+    ("1:M 01 May 2026 10:00:00.123 # ", 0),
+    ("05-01 10:00:00.123  1412  1460 E Shop: ", 0),
+    ("E/Shop( 1412): ", 0),
+    ("E0501 10:00:00.123456   41 main.go:12] ", 0),
+    ("May  1 10:00:00 web1 shop[41]: ", 0),
+    ("<131>1 2026-05-01T10:00:00.123Z web1 shop 41 - - ", 0),
+    ("2026-05-01T10:00:00.123+09:00 ERROR 1 --- [shop] [main] c.a.Svc : ", 0),
+    ("fail: Shop.Worker[0]\n", 6),
+    ("fail: Shop.Worker[0]\n", 0),
+    ("crit: Shop.Auth.Token[14]\n", 6),
+    ("fail: X.ApiKey[0]\n", 6),
+];
+
+/// Every form of a secret that spans lines, in every kind of log. A fix for one
+/// writer has opened a leak in another more than once.
+#[test]
+fn every_layout_from_every_writer() {
+    let mut leaks = Vec::new();
+    for (l, layout) in LAYOUTS.iter().enumerate() {
+        for (w, (front, indent)) in WRITERS.iter().enumerate() {
+            for (c, container) in ["", "api-1  | ", "2026-05-01T10:00:00.000000000Z "].iter().enumerate() {
+                let name = format!("{}{}", PREFIXES[(l + w + c) % 10], NAMES[(l * 3 + w + c * 5) % NAMES.len()]);
+                let pad = format!("\n{}", " ".repeat(*indent));
+                let entry = format!("{front}{}{}", &pad[1..], fill(layout, &name, "leakzq").replace('\n', &pad));
+                let text = format!("{front}{}all fine\n{entry}\n{front}{}done\n", &pad[1..], &pad[1..]);
+                let log: String = text.lines().map(|l| format!("{container}{l}\n")).collect();
+                let out = outputs(&log);
+                if let Some(k) = out.iter().position(|o| o.contains("leakzq")) {
+                    leaks.push(format!("{layout:?} after {front:?} in {container:?}, output {k}"));
+                }
+                assert!(out[1].contains("done") && out[3].contains("done"), "{log}\n{}", out[1]);
+            }
+        }
+    }
+    fail_on(leaks, LAYOUTS.len() * WRITERS.len() * 3);
+}
+
 /// A line that looks like the first half of a secret must not blank the line below.
 #[test]
 fn no_half_secret_hides_the_next_line() {
@@ -526,11 +575,22 @@ fn no_half_secret_hides_the_next_line() {
         "level=error msg=\"payment down\"",
         "  FATAL payment down",
     ];
+    const HEADS: &[&str] = &[
+        "",
+        "INFO ",
+        "2026-05-01 10:00:01 INFO ",
+        "[2026-05-01 10:00:01] production.INFO: ",
+        "I, [2026-05-01T10:00:01.123456 #41]  INFO -- : ",
+        "1:M 01 May 2026 10:00:01.123 * ",
+        "05-01 10:00:01.123  1412  1460 I Shop: ",
+        "info: Shop.Worker[0]\n      ",
+        "info: X.ApiKey[0]\n      ",
+    ];
     let mut hidden = Vec::new();
     for half in HALVES {
         for name in ["password", "_authToken"] {
             for next in NEXT {
-                for head in ["", "INFO ", "2026-05-01 10:00:01 INFO "] {
+                for head in HEADS {
                     let log = format!("{head}{}\n{next}\nINFO bye\n", fill(half, name, ""));
                     let out = outputs(&log);
                     if let Some(k) = out.iter().position(|o| !o.contains("payment down")) {
@@ -540,7 +600,7 @@ fn no_half_secret_hides_the_next_line() {
             }
         }
     }
-    fail_on(hidden, HALVES.len() * 2 * NEXT.len() * 3);
+    fail_on(hidden, HALVES.len() * 2 * NEXT.len() * HEADS.len());
 }
 
 /// The time may grow with the input and no faster, for every notation, on one

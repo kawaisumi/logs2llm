@@ -797,12 +797,54 @@ fn a_line_with_a_wrong_clock_does_not_change_the_traffic() {
             }
         };
         let out = render(&diff(&full, &with(&full)), 1000, Format::Text);
-        assert!(!out.contains("Traffic") && out.contains("1 event of the incident log, far from"), "{out}");
+        assert!(
+            !out.contains("Traffic") && out.contains("event of the incident log: an outage or a wrong clock"),
+            "{out}"
+        );
         for (a, b) in [(with(&full), few.clone()), (full.clone(), with(&few)), (with(&full), with(&few))] {
             let out = render(&diff(&a, &b), 1000, Format::Text);
             assert!(out.contains("Traffic fell") && out.contains("DROP to 1/20"), "{odd}: {out}");
         }
     }
+}
+
+/// Whether a clock was wrong or the system was down, the report must say what it
+/// saw, and never that nothing disappeared. Each fix for one has broken the other.
+#[test]
+fn diff_never_hides_a_gap() {
+    let regions = ["us", "eu", "jp"];
+    let base = shop(3600, 1, &regions, "");
+    let within = |from: usize, to: usize| -> String {
+        let lines = base.lines().filter(|l| {
+            let s = |r: std::ops::Range<usize>| l[r].parse::<usize>().unwrap();
+            (from..to).contains(&((s(11..13) - 10) * 3600 + s(14..16) * 60 + s(17..19)))
+        });
+        lines.map(|l| format!("{l}\n")).collect()
+    };
+    let restart = |n: usize| within(3500, 3500 + n);
+    for (name, log, want) in [
+        (
+            "down, a few lines after the restart",
+            within(0, 300) + &restart(2),
+            "before the last 2 events of the incident",
+        ),
+        ("down for most of the time", within(0, 300) + &restart(100), "Traffic fell"),
+        ("down in the middle", within(0, 900) + &within(1800, 3600), "Nothing was logged for 15m"),
+        ("down in the middle for a short time", within(0, 900) + &within(1200, 3600), "Nothing was logged for 5m"),
+        ("down until the end", within(0, 300), "covers 4m59s, the baseline 59m59s"),
+        ("one line, then down, then all", within(0, 1) + &within(3000, 3600), "after the first"),
+    ] {
+        for format in [Format::Text, Format::Markdown, Format::Json] {
+            let out = render(&diff(&base, &log), 1000, format);
+            assert!(out.contains(want), "{name}: {out}");
+            assert!(!out.contains("none that dropped or disappeared"), "{name}: {out}");
+        }
+    }
+    // The gap can be in the baseline, too, and an ordinary log has none.
+    let out = render(&diff(&(within(0, 300) + &restart(2)), &base), 1000, Format::Text);
+    assert!(out.contains("events of the baseline: an outage"), "{out}");
+    let out = render(&diff(&base, &shop(3600, 1, &["jp", "us", "eu"], "")), 1000, Format::Text);
+    assert!(out.contains("none that dropped") && !out.contains("Nothing was logged"), "{out}");
 }
 
 #[test]

@@ -1110,14 +1110,9 @@ fn line_names_secret(s: &[u8], i: usize) -> bool {
         None if from == 0 => 0,
         None => return false,
     };
-    let entry = |at: usize| {
-        let line = line_at(s, at);
-        let line = line.trim_ascii_start();
-        let line = line.strip_prefix(b"- ").unwrap_or(line);
-        line.trim_ascii_start()
-    };
+    let entry = |at: usize| entry_text(line_at(s, at));
     // The key has to be the first word on its line.
-    if !matches!(s[start..i].trim_ascii(), b"" | b"-" | b"\"" | b"- \"") {
+    if !matches!(entry_text(&s[start..i]), b"" | b"\"") {
         return false;
     }
     let names = |at: usize| {
@@ -1559,6 +1554,22 @@ enum Below {
     Nothing,
 }
 
+/// Whether nothing but a time, a level or a logger can be before the text that
+/// follows: `` or `ERROR:shop.svc:` or `[main] `, unlike the words of a sentence.
+fn ends_a_front(before: &[u8]) -> bool {
+    before.trim_ascii_end().last().is_none_or(|b| matches!(b, b':' | b']' | b'-' | b'#' | b'|'))
+}
+
+/// The text of a line that begins an entry of a list: behind its last dash, when
+/// only a front is before it.
+fn entry_text(line: &[u8]) -> &[u8] {
+    let near = &line[..line.len().min(200)];
+    match memchr::memmem::rfind(near, b"- ") {
+        Some(p) if ends_a_front(&line[..p]) => line[p + 2..].trim_ascii_start(),
+        _ => line.trim_ascii_start(),
+    }
+}
+
 /// Looks for the value on the line below its key at `i`. It has to be indented,
 /// or quoted like the key.
 fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
@@ -1573,7 +1584,7 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
     let line = line_at(s, at);
     let string = matches!(line.first(), Some(b'"' | b'\'' | b'[' | b'{'));
     // YAML allows the items of a list right below their key.
-    let list = line.starts_with(b"- ") && own.trim_ascii().is_empty();
+    let list = line.starts_with(b"- ") && ends_a_front(own);
     if line.is_empty() || !(deeper || quoted && string || list) {
         return Below::Nothing;
     }
@@ -2045,6 +2056,8 @@ mod tests {
     #[test]
     fn useful_text_survives() {
         for s in [
+            "ERROR missing credentials:\n- run login first",
+            "ERROR svc: no api key:\n- set one in the file",
             "invalid token: expired",
             "password is incorrect",
             "max_tokens=3000 total tokens: 512",
