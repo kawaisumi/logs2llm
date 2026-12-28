@@ -228,9 +228,8 @@ pub struct Report {
     pub volume: Option<(f64, f64)>,
     /// For a diff: both logs have times, so their events per hour were compared.
     pub timed: bool,
-    /// For a diff: events of the baseline and of the incident whose time is so far
-    /// from all others that it did not count for the length of the log.
-    pub far: [u64; 2],
+    /// The time that the baseline and the incident log cover.
+    pub cover: [diff::Cover; 2],
     /// For a diff: further templates that occurred fewer than ten times in the
     /// baseline and are absent from the incident.
     pub rare_gone: usize,
@@ -378,7 +377,7 @@ impl Analyzer {
         };
         // "- value: x" above "name: password"
         let mut joint = Vec::new();
-        let list = list_start(head);
+        let list = text::message_start(head);
         if self.config.redact && !e.body.is_empty() && redact::names_value(&head[list..]) {
             let lines: Vec<&[u8]> = [&head[list..]].into_iter().chain(e.body.split(|&b| b == b'\n').take(6)).collect();
             joint = [&head[..list], &redact::redact_lines(&lines)[0]].concat();
@@ -394,7 +393,7 @@ impl Analyzer {
             Some(id) => (id, false),
             None => {
                 // Whatever the tree stores can reach the report, so redact first.
-                if let Cow::Owned(clean) = self.redact(head) {
+                if let Cow::Owned(clean) = self.redact_message(head) {
                     self.masked.run(&clean);
                     secret = true;
                 } else {
@@ -579,9 +578,24 @@ impl Analyzer {
         redact_with(&self.config, s)
     }
 
+    /// Like `redact`, for a message with the lines below it. What follows a logger
+    /// is searched first, as if it began the line, and never instead of the whole:
+    /// a logger can be called `Token`, and a list can begin behind its name.
+    fn redact_message<'a>(&self, s: &'a [u8]) -> Cow<'a, [u8]> {
+        let start = text::message_start(s);
+        match self.redact(&s[start..]) {
+            Cow::Owned(clean) if start > 0 => {
+                let whole = [&s[..start], &clean].concat();
+                Cow::Owned(self.redact(&whole).into_owned())
+            }
+            Cow::Borrowed(_) if start > 0 => self.redact(s),
+            clean => clean,
+        }
+    }
+
     /// Redacts, then shortens, then makes the text safe to display.
     fn text(&self, s: &[u8], max: usize) -> String {
-        let clean = self.redact(s);
+        let clean = self.redact_message(s);
         display(&String::from_utf8_lossy(clip_middle(&clean, max, &mut Vec::new())))
     }
 
@@ -632,12 +646,7 @@ impl Analyzer {
         }
         // Together, because a name at the end of the message can belong to a value below.
         let joint = [e.head, b"\n", e.body].concat();
-        let mut clean = self.redact(&joint);
-        // "ShopSvc: - name: x": a list that goes on below begins behind a logger.
-        let list = list_start(e.head);
-        if list > 0 && clean.starts_with(&e.head[..list]) {
-            clean = [&clean[..list], &self.redact(&clean[list..])].concat().into();
-        }
+        let clean = self.redact_message(&joint);
         let split = memchr::memchr(b'\n', &clean).unwrap_or(clean.len());
         let show = |s: &[u8], max| display(&String::from_utf8_lossy(clip_middle(s, max, &mut Vec::new())));
         let body = clean.get(split + 1..).unwrap_or_default();
@@ -710,7 +719,8 @@ impl Analyzer {
 
     fn report(mut self, is_diff: bool) -> Report {
         let total = self.events[1];
-        let [(before, far_before), (now, far_now)] = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        let cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        let (before, now) = (cover[0].length, cover[1].length);
         // A few seconds say nothing about how long a log is.
         let timed = is_diff && before >= 60_000 && now >= 1000;
         let time = timed.then_some(now as f64 / before as f64);
@@ -859,7 +869,7 @@ impl Analyzer {
             onset,
             volume,
             timed,
-            far: [far_before, far_now],
+            cover,
             rare_gone,
             filtered: self.config.min_level.is_some(),
             original: kept.original.as_ref().filter(|_| !is_diff).map(|o| o.0.clone()),
@@ -932,12 +942,6 @@ fn field_text(config: &Config, key: &[u8], raw: &[u8]) -> Option<String> {
     let clean = if config.redact { redact::redact_line(&decoded) } else { Cow::Borrowed(&decoded[..]) };
     let text = display(&String::from_utf8_lossy(&clean)).replace(['\n', '\t'], " ");
     Some(stack::clip(&text, 2 * MAX_VALUE))
-}
-
-/// Where the first item of a list begins behind the name of a logger:
-/// `ShopSvc: - name: x`. Zero when there is none.
-fn list_start(head: &[u8]) -> usize {
-    memchr::memmem::find(&head[..head.len().min(100)], b": - ").map_or(0, |p| p + 2)
 }
 
 /// Shortens the long quoted parts of an access log entry, which name browsers

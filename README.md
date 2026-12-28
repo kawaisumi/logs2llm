@@ -103,6 +103,7 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
   - `avg 40ms -> 899ms (23x) for GET /reco`, and values that the baseline never had, `size=5 (was 50)` or `region=br`.
   - What went missing: `Traffic fell: 2000 -> 100 events per hour`, templates that dropped to a third or less or are gone, such as
     `backup finished`, and values, `region=eu gone (was x1200 of 3600)`. This needs logs that cover about the same time.
+  - Pauses that the baseline does not have: `Nothing was logged for 15m from 10:20:00`.
   - Pods and hosts count as new or missing only when others stayed, because a rollout replaces all of them.
   - Not compared: which values occur in a field with more than 8 different ones. Such fields are compared by their average.
 - **What it does not know.** When most lines state no level that logs2llm knows, the report says that errors may be among them.

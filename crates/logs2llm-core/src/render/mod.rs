@@ -242,18 +242,20 @@ impl Renderer<'_> {
         if let Some(at) = r.onset {
             let _ = writeln!(s, "Errors began or jumped around {}.", time::format(at, true));
         }
-        for note in self.notes() {
+        let notes = self.notes();
+        for note in &notes {
             let _ = writeln!(s, "{note}");
         }
         if r.templates.is_empty() {
             s.push_str(if r.events == 0 {
                 "No log events found.\n"
             } else if r.is_diff {
-                if r.volume.is_some() {
-                    "No new or surging templates, none that changed more than the rest, and no values that moved. \
+                // Whoever reads "nothing disappeared" next to an outage is misled.
+                if notes.is_empty() {
+                    "No new or surging templates, none that dropped or disappeared, and no values that moved. \
                      Not compared: which values occur, for fields with more than 8 of them.\n"
                 } else {
-                    "No new or surging templates, none that dropped or disappeared, and no values that moved. \
+                    "No new or surging templates, and no values that moved. \
                      Not compared: which values occur, for fields with more than 8 of them.\n"
                 }
             } else {
@@ -265,6 +267,41 @@ impl Renderer<'_> {
         s
     }
 
+    /// Pauses, and logs that cannot be compared as they are.
+    fn notes_on_time(&self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let [base, now] = &self.report.cover;
+        for (cover, log) in [(base, "baseline"), (now, "incident log")] {
+            for (far, place) in [(cover.before, "after the first"), (cover.after, "before the last")] {
+                if far.events > 0 {
+                    let events = if far.events == 1 { "event".into() } else { format!("{} events", far.events) };
+                    notes.push(format!(
+                        "Nothing was logged for {} {place} {events} of the {log}: an outage or a wrong clock. \
+                         What lies beyond that gap did not count for the length of the log.",
+                        duration(far.gap)
+                    ));
+                }
+            }
+        }
+        if let Some((from, gap)) = now.new_pause(base) {
+            let usual = duration(base.pause.1);
+            notes.push(format!(
+                "Nothing was logged for {} from {}. The longest pause in the baseline is {usual}.",
+                duration(gap),
+                time::format(from, true)
+            ));
+        }
+        let (a, b) = (base.length, now.length);
+        if self.report.timed && b * 3 <= a {
+            notes.push(format!(
+                "The incident log covers {}, the baseline {}. What is missing may lie after its end.",
+                duration(b),
+                duration(a)
+            ));
+        }
+        notes
+    }
+
     /// What a reader must know before trusting the list of templates.
     fn notes(&self) -> Vec<String> {
         let r = self.report;
@@ -273,10 +310,8 @@ impl Renderer<'_> {
             let word = if b < a { "fell" } else { "rose" };
             notes.push(format!("Traffic {word}: {} -> {} events per hour ({}).", whole(a), whole(b), factor(a, b)));
         }
-        for (n, log) in r.far.iter().zip(["baseline", "incident log"]).filter(|f| r.is_diff && *f.0 > 0) {
-            let events = if *n == 1 { "event" } else { "events" };
-            notes
-                .push(format!("{n} {events} of the {log}, far from all others in time, did not count for its length."));
+        if r.is_diff {
+            notes.extend(self.notes_on_time());
         }
         let (before, now) = (r.baseline_events.max(1) as f64, r.events.max(1) as f64);
         if r.is_diff && !r.timed && before.max(now) >= 50.0 && (before / now).max(now / before) >= 3.0 {

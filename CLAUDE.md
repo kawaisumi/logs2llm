@@ -76,8 +76,16 @@ Name the test in the rule. Each rule below came from a real bug.
 20. **Never say "nothing" about something that was not looked at.** A clean report is a claim: "no errors" for a log whose levels
     are unknown, "nothing changed" while traffic fell by 95%, an access log without its last fields. Recognize it, or say in the
     report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
-    `android_entries_of_one_millisecond_keep_their_level`, `access_logs_keep_their_extra_fields`, `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
+    `android_entries_of_one_millisecond_keep_their_level`, `access_logs_keep_their_extra_fields`,
+    `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
     The same holds for "traffic fell": one line with a wrong clock must not decide it (`diff::Length`). Test:
     `acceptance.rs::a_line_with_a_wrong_clock_does_not_change_the_traffic`.
 21. **Search before you split.** A secret and its name can end up in two fields, lines or values. Test each new way to take a line
-    apart in `secrets.rs::wrap` ("envoy", "android") and each new line front in `masking_grid.rs::FRAMES`.
+    apart in `secrets.rs::wrap` ("envoy", "android") and each new line front in `masking_grid.rs::FRAMES` and `WRITERS`.
+22. **A fix is tested on its whole class and on what it undoes, not on the reported case.** Three rounds in a row, a fix opened the
+    opposite bug: masking a line alone for one logger leaked what went on below it, and ignoring a wrong clock hid an outage.
+    Before a fix, write down what the old code did right there and make that a case, too. For secrets the class is every layout
+    from every log writer: `masking_grid.rs::every_layout_from_every_writer`, `no_half_secret_hides_the_next_line`. For time it is
+    every gap, by a wrong clock or a real outage: `acceptance.rs::diff_never_hides_a_gap`,
+    `a_line_with_a_wrong_clock_does_not_change_the_traffic`. When the times or the text allow two readings, report both.
+    Run every script of past attack tests on the old and the new build before pushing.
