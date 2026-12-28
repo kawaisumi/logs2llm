@@ -294,7 +294,7 @@ impl Renderer<'_> {
         let (a, b) = (base.length, now.length);
         if self.report.timed && b * 3 <= a {
             notes.push(format!(
-                "The incident log covers {}, the baseline {}. What is missing may lie after its end.",
+                "The incident log covers {}, the baseline {}. What is missing may lie outside the time it covers.",
                 duration(b),
                 duration(a)
             ));
