@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 keywords.workspace = true
 categories = ["parsing", "text-processing", "development-tools::debugging"]
+readme = "README.md"
+# The tests read files outside the package, so they are not published.
+exclude = ["tests/"]
 
 [dependencies]
 memchr = "2.7"
