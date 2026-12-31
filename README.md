@@ -117,6 +117,7 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
   - Pods and hosts count as new or missing only when others stayed, because a rollout replaces all of them.
   - Not compared: which values occur in a field with more than 8 different ones. Such fields are compared by their average.
 - **What it does not know.** When most lines state no level that logs2llm knows, the report says that errors may be among them.
+  In a line without a level, an empty error field such as `error=nil` counts as no error, even if another field names a cause.
   It trusts the levels that a log states. **A failure that is logged as INFO, and only a few times, looks like any other rare
   message** and can be left out of a short report. Raise `--max-tokens` when that matters.
 - **Build and test output** is not cut into templates. The lines around each failure stay together and in order.
