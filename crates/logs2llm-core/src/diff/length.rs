@@ -66,8 +66,13 @@ impl Length {
         if let (Some(a), Some(b)) = (all.first(), all.last()) {
             cover.length = (b.0 - a.0).saturating_mul(self.width);
         }
-        let pause = all.windows(2).map(|w| (w[1].0 - w[0].0, w[0].0)).max_by_key(|p| p.0);
-        cover.pause = pause.map_or((0, 0), |(gap, at)| (at.saturating_mul(self.width), gap.saturating_mul(self.width)));
+        cover.events = total;
+        let mut pauses: Vec<(i64, i64)> = all.windows(2).map(|w| (w[0].0, w[1].0 - w[0].0)).collect();
+        pauses.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
+        let places = std::iter::once(&mut cover.pause).chain(&mut cover.next_pauses);
+        for (to, (at, gap)) in places.zip(pauses) {
+            *to = (at.saturating_mul(self.width), gap.saturating_mul(self.width));
+        }
         cover
     }
 }
@@ -84,6 +89,9 @@ pub struct Cover {
     pub after: Far,
     /// The longest time without an event: when it began, and how long it was.
     pub pause: (i64, i64),
+    /// Those that come after it, by length.
+    pub next_pauses: [(i64, i64); 3],
+    pub events: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -96,8 +104,34 @@ pub struct Far {
 impl Cover {
     /// The pause, when nothing like it is in the `baseline`.
     pub fn new_pause(&self, baseline: &Cover) -> Option<(i64, i64)> {
-        let (_, gap) = self.pause;
-        (gap >= 60_000 && gap * 20 >= self.length && gap >= 3 * baseline.pause.1.max(1000)).then_some(self.pause)
+        let gap = self.pause.1;
+        let times = gap / baseline.pause.1.max(1000);
+        // Fifteen minutes are little of a day, but not when a minute was the most before.
+        let long = gap * 20 >= self.length && times >= 3 || gap >= 300_000 && times >= 5 || times >= 10;
+        (gap >= 60_000 && long).then_some(self.pause)
+    }
+
+    /// Up to three pauses that nothing else in the same log comes close to, in
+    /// order of time, and the longest of the others.
+    pub fn own_pauses(&self) -> (Vec<(i64, i64)>, i64) {
+        let [a, b, c] = self.next_pauses;
+        let p = [self.pause, a, b, c];
+        for n in 1..p.len() {
+            let (long, usual) = (p[n - 1].1, p[n].1.max(1000));
+            // Several pauses of the same length are a schedule: nights, or a job that runs each hour.
+            let schedule = n > 1 && long * 10 >= p[0].1 * 9;
+            if self.events >= 50 && long >= 300_000 && long >= 10 * usual && !schedule {
+                let mut found = p[..n].to_vec();
+                found.sort_unstable();
+                return (found, usual);
+            }
+        }
+        (Vec::new(), 0)
+    }
+
+    /// Whether the few events far from the others say more than that a log is sparse.
+    pub fn is_far(&self, far: &Far) -> bool {
+        far.events > 0 && self.events >= 100 && far.gap >= 300_000 && far.gap >= 10 * self.pause.1.max(1000)
     }
 }
 
@@ -166,6 +200,15 @@ mod tests {
         assert_eq!(down.new_pause(&base), Some((599_000, 1_201_000)));
         let late = cover(&mut (0..300).chain(3500..3503));
         assert_eq!(late.after, Far { events: 3, gap: 3_201_000 });
+        // Fifteen minutes in a day, when nothing else stops for more than a few seconds.
+        let day = cover(&mut (0..86_400).step_by(5));
+        let down = cover(&mut (0..86_400).step_by(5).filter(|s| !(40_000..40_900).contains(s)));
+        assert!(down.new_pause(&day).is_some_and(|p| (900_000..=950_000).contains(&p.1)), "{down:?}");
+        assert_eq!(down.own_pauses().0.len(), 1);
+        assert_eq!(day.own_pauses().0, []);
+        // Jobs that run each hour, and office hours.
+        assert_eq!(cover(&mut (0..4).flat_map(|h| (0..40).map(move |s| h * 3600 + s))).own_pauses().0, []);
+        assert_eq!(cover(&mut (0..4).flat_map(|d| (0..9000).map(move |s| d * 86_400 + s * 4))).own_pauses().0, []);
         let early = cover(&mut (0..1).chain(5000..5300));
         assert_eq!(early.before, Far { events: 1, gap: 5_000_000 });
     }

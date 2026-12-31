@@ -900,3 +900,24 @@ fn the_timeline_names_the_day() {
     let line = short.lines().find(|l| l.starts_with("Errors per")).unwrap_or_else(|| panic!("{short}"));
     assert!(line.contains(": 09:07:00=") && !line.contains("05-01"), "{line}");
 }
+
+/// A pause is reported when nothing else in the log, or in the baseline, is like it.
+#[test]
+fn pauses_and_shorter_logs_are_reported() {
+    let log = |skip: std::ops::Range<usize>, end: usize| -> String {
+        let times = (0..end).step_by(7).filter(|t| !skip.contains(t));
+        times.map(|t| format!("{} INFO request served in {}ms\n", stamp(t), t % 90)).collect()
+    };
+    let day = 13 * 3600;
+    let (steady, down) = (log(0..0, day), log(30_000..30_900, day));
+    for format in [Format::Markdown, Format::Text, Format::Json] {
+        let out = render(&analyze(down.as_bytes()), 1000, format);
+        assert!(out.contains("Nothing was logged for 15m"), "{out}");
+        assert!(!render(&analyze(steady.as_bytes()), 1000, format).contains("Nothing was logged"));
+        let out = render(&diff(&steady, &down), 1000, format);
+        assert!(out.contains("Nothing was logged for 15m"), "{out}");
+        let out = render(&diff(&steady, &log(0..0, day / 2)), 1000, format);
+        assert!(out.contains("The incident log covers"), "{out}");
+        assert!(!render(&diff(&steady, &log(0..0, day * 9 / 10)), 1000, format).contains("The incident log covers"));
+    }
+}

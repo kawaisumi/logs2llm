@@ -272,16 +272,36 @@ impl Renderer<'_> {
         let mut notes = Vec::new();
         let [base, now] = &self.report.cover;
         for (cover, log) in [(base, "baseline"), (now, "incident log")] {
+            let diff = self.report.is_diff;
             for (far, place) in [(cover.before, "after the first"), (cover.after, "before the last")] {
-                if far.events > 0 {
+                if far.events > 0 && (diff || cover.is_far(&far)) {
                     let events = if far.events == 1 { "event".into() } else { format!("{} events", far.events) };
-                    notes.push(format!(
-                        "Nothing was logged for {} {place} {events} of the {log}: an outage or a wrong clock. \
-                         What lies beyond that gap did not count for the length of the log.",
-                        duration(far.gap)
-                    ));
+                    let mut note = format!(
+                        "Nothing was logged for {} {place} {events} of the {}: an outage or a wrong clock.",
+                        duration(far.gap),
+                        if diff { log } else { "log" }
+                    );
+                    if diff {
+                        note += " What lies beyond that gap did not count for the length of the log.";
+                    }
+                    notes.push(note);
                 }
             }
+        }
+        if !self.report.is_diff {
+            let (pauses, usual) = now.own_pauses();
+            if !pauses.is_empty() {
+                let each: Vec<String> = pauses
+                    .iter()
+                    .map(|&(at, gap)| format!("{} from {}", duration(gap), time::format(at, true)))
+                    .collect();
+                notes.push(format!(
+                    "Nothing was logged for {}. The next longest pause in this log is {}.",
+                    each.join(" and for "),
+                    duration(usual)
+                ));
+            }
+            return notes;
         }
         if let Some((from, gap)) = now.new_pause(base) {
             let usual = duration(base.pause.1);
@@ -292,7 +312,7 @@ impl Renderer<'_> {
             ));
         }
         let (a, b) = (base.length, now.length);
-        if self.report.timed && b * 3 <= a {
+        if self.report.timed && b * 4 <= a * 3 && a - b >= 60_000 {
             notes.push(format!(
                 "The incident log covers {}, the baseline {}. What is missing may lie outside the time it covers.",
                 duration(b),
@@ -310,9 +330,7 @@ impl Renderer<'_> {
             let word = if b < a { "fell" } else { "rose" };
             notes.push(format!("Traffic {word}: {} -> {} events per hour ({}).", whole(a), whole(b), factor(a, b)));
         }
-        if r.is_diff {
-            notes.extend(self.notes_on_time());
-        }
+        notes.extend(self.notes_on_time());
         let (before, now) = (r.baseline_events.max(1) as f64, r.events.max(1) as f64);
         if r.is_diff && !r.timed && before.max(now) >= 50.0 && (before / now).max(now / before) >= 3.0 {
             notes.push(
