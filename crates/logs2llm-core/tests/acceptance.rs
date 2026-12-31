@@ -1093,3 +1093,33 @@ fn reports_say_how_much_they_cover() {
     let errors = render(&analyze(service_log(20_000, 40).as_bytes()), 1000, Format::Text);
     assert!(errors.contains(" kinds of ERROR) did not fit"), "{errors}");
 }
+
+/// "Nothing was logged" is a claim about every line, also about those whose time is unknown.
+#[test]
+fn a_pause_with_lines_in_it_is_not_silence() {
+    let line = |t: usize| format!("{} INFO request served\n", stamp(t));
+    let log = |fill: &str| -> String {
+        (0..5000).map(line).chain([fill.to_string()]).chain((6200..14_400).map(line)).collect()
+    };
+    let steady: String = (0..14_400).map(line).collect();
+    let other: String =
+        (0..900).map(|i| format!("01.05.2026 11:{:02}:{:02} INFO other\n", 24 + i / 60, i % 60)).collect();
+    for (fill, count) in [("worker busy\n".repeat(900), 900), (other, 900), ("last words\n".into(), 1)] {
+        for r in [analyze(log(&fill).as_bytes()), diff(&steady, &log(&fill))] {
+            let out = render(&r, 1000, Format::Text);
+            let want = format!("(lines without one: {count})");
+            assert!(out.contains(&want) && !out.contains("Nothing was logged for"), "{out}");
+        }
+    }
+    for r in [analyze(log("").as_bytes()), diff(&steady, &log(""))] {
+        assert!(render(&r, 1000, Format::Text).contains("Nothing was logged for 20m"));
+    }
+}
+
+/// A request and its reply can use the same names.
+#[test]
+fn two_objects_in_a_message_are_counted_apart() {
+    let log: String = (0..1000).map(|i| format!("INFO req {{\"code\":1}} reply {{\"code\":{}}}\n", i % 2)).collect();
+    let out = render(&analyze(log.as_bytes()), 1000, Format::Text);
+    assert!(out.contains("code (2nd JSON) 0 x500, 1 x500") && !out.contains("x1500"), "{out}");
+}

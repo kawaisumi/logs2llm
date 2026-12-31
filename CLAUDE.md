@@ -85,7 +85,8 @@ Name the test in the rule. Each rule below came from a real bug.
     What finds no room is counted or named, events, fields and kinds of errors: `reports_say_how_much_they_cover`,
     `long_json_fields_do_not_vanish`.
     The same holds for "traffic fell": one line with a wrong clock must not decide it (`diff::Length`). Test:
-    `acceptance.rs::a_line_with_a_wrong_clock_does_not_change_the_traffic`.
+    `acceptance.rs::a_line_with_a_wrong_clock_does_not_change_the_traffic`. And for "nothing was logged": lines without a known
+    time may stand in the gap. Test: `a_pause_with_lines_in_it_is_not_silence`.
 21. **Search before you split.** A secret and its name can end up in two fields, lines or values. Test each new way to take a line
     apart in `secrets.rs::wrap` ("envoy", "android") and each new line front in `masking_grid.rs::FRAMES` and `WRITERS`.
 22. **A fix is tested on its whole class and on what it undoes, not on the reported case.** Three rounds in a row, a fix opened the

@@ -743,7 +743,7 @@ fn infer(msg: &[u8]) -> Level {
             // "Failures: 0", "failed=0"
             || matches!(s.get(i + n), Some(b':' | b'='))
                 && matches!(s[i + n + 1..].trim_ascii_start(), [b'0'] | [b'0', b',' | b' ' | b';' | b')', ..])
-            || !(n > 5 && exception_name(word)) && !word.iter().all(u8::is_ascii_uppercase) && empty_value(&s[i + n..]);
+            || !(n > 5 && exception_name(word)) && !word.iter().all(u8::is_ascii_uppercase) && empty_value(&s[..i], word, &s[i + n..]);
         if n >= 4 && !joined && !negated {
             let level = if word.iter().all(u8::is_ascii_uppercase) {
                 Level::from_word(word).filter(|&l| l >= Level::Warn)
@@ -781,25 +781,36 @@ fn infer(msg: &[u8]) -> Level {
     found
 }
 
-/// Whether `error` is followed by a value that says there was none: `: nil`, `=false`, `": null}`.
-/// `error: nil pointer dereference` and `error: none of the hosts replied` are errors.
-fn empty_value(after: &[u8]) -> bool {
-    let after = after.strip_prefix(b"\\").unwrap_or(after);
-    let after = after.strip_prefix(b"\"").unwrap_or(after);
-    let (assigned, value) = match after {
+/// Whether the failure word that `after` follows is a field that says there was none: `error: nil`,
+/// `failed=false`, `"error":null}`. `before` is the text in front of the word. Java prints
+/// `Payment failed: null` for a failure without a message, so only a field named `error` can be null.
+fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
+    let named = word.eq_ignore_ascii_case(b"error") || word.eq_ignore_ascii_case(b"errors");
+    let bare = after.strip_prefix(b"\\").unwrap_or(after);
+    let quoted = bare.first() == Some(&b'"');
+    let bare = bare.strip_prefix(b"\"").unwrap_or(bare);
+    // "Connection error: null" says what failed, "completed with error: nil" that nothing did.
+    let front = before.trim_ascii_end();
+    let last = &front[front.iter().rposition(|b| !b.is_ascii_alphanumeric()).map_or(0, |p| p + 1)..];
+    let field = quoted || last.is_empty() || [&b"with"[..], b"and"].iter().any(|w| last.eq_ignore_ascii_case(w));
+    let (assigned, value) = match bare {
         [b'=', rest @ ..] => (true, rest),
         [b':', rest @ ..] => (false, rest),
         // "done, error nil" at the end
         [b' ', rest @ ..] => {
-            return [&b"nil"[..], b"(nil)", b"<nil>", b"null", b"(null)"].iter().any(|v| rest.trim_ascii() == *v)
+            let nil = [&b"nil"[..], b"(nil)", b"<nil>", b"null", b"(null)"].iter().any(|v| rest.trim_ascii() == *v);
+            return named && field && nil;
         }
         _ => return false,
     };
     let value = value.trim_ascii_start();
     let open = value.iter().take(1).filter(|b| matches!(b, b'(' | b'<' | b'"')).count();
     let n = word_len(&value[open..]);
-    const EMPTY: [&[u8]; 6] = [b"nil", b"null", b"none", b"undefined", b"false", b"nullptr"];
-    if !EMPTY.iter().any(|v| v.eq_ignore_ascii_case(&value[open..open + n])) {
+    let text = &value[open..open + n];
+    let no = text.eq_ignore_ascii_case(b"false");
+    const EMPTY: [&[u8]; 5] = [b"nil", b"null", b"none", b"undefined", b"nullptr"];
+    let nil = named && (assigned || field) && EMPTY.iter().any(|v| v.eq_ignore_ascii_case(text));
+    if !no && !nil {
         return false;
     }
     let mut end = open + n;
@@ -815,18 +826,34 @@ fn empty_value(after: &[u8]) -> bool {
         end += 1;
     }
     match &value[end..] {
-        [] | [b',' | b';' | b')' | b'}' | b']' | b'|' | b'"' | b'\n', ..] => true,
-        [b'.', rest @ ..] => rest.is_empty() || rest[0] == b' ',
+        [] | [b')' | b'}' | b']' | b'"' | b'\\' | b'\n', ..] | [b'.'] => true,
+        [b',' | b';' | b'|', rest @ ..] => next_field(rest),
         [b' ' | b'\t', rest @ ..] => {
             let rest = rest.trim_ascii_start();
-            let key = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
-            assigned
-                || rest.is_empty()
-                || key > 0 && rest.get(key) == Some(&b'=')
-                || matches!(rest[0], b'|' | b'(' | b'}')
+            // "failed=false retries left": a flag needs no explanation.
+            no && assigned
+                || match rest {
+                    [] | [b'}' | b')' | b']', ..] => true,
+                    [b'|', rest @ ..] => next_field(rest),
+                    rest => next_field(rest),
+                }
         }
         _ => false,
     }
+}
+
+/// Whether `s` goes on with `key=` or `"key":`. Anything else after an empty error, a cause above
+/// all, can be what went wrong: `error: null, cause: disk full`.
+fn next_field(s: &[u8]) -> bool {
+    let s = s.trim_ascii_start();
+    let s = s.strip_prefix(b"\\").unwrap_or(s);
+    if s.is_empty() || s[0] == b'"' {
+        return true;
+    }
+    let n = s.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
+    let key = &s[..n];
+    let cause = [&b"cause"[..], b"reason"].iter().any(|k| key.eq_ignore_ascii_case(k));
+    n > 0 && s.get(n) == Some(&b'=') && !cause
 }
 
 fn exception_name(w: &[u8]) -> bool {
@@ -897,13 +924,27 @@ mod tests {
             // A field that says there was no error.
             ("upload finished, error: nil", Unknown),
             ("upload finished, error: (null)", Unknown),
-            ("upload finished: Error: <none>, 12 files", Unknown),
+            ("upload finished: Error: <none>, files=12", Unknown),
+            ("scan completed with error: nil", Unknown),
             ("done error=nil took=3ms", Unknown),
             ("done failed=false retries left", Unknown),
             ("reply {\"error\": null, \"ok\": true}", Unknown),
             ("reply {\\\"error\\\":null}", Unknown),
             ("task ended with error nil", Unknown),
             ("done, error: none id=7", Unknown),
+            // Java prints null for an exception without a message.
+            ("Payment failed: null", Error),
+            ("Connection error: null", Error),
+            ("exception: null", Error),
+            ("fatal: null", Fatal),
+            ("Failure: none", Error),
+            ("error: null, cause: disk full", Error),
+            ("error: null, reason=disk full", Error),
+            ("error: nil (disk full)", Error),
+            ("error: none; service down", Error),
+            ("error: nil. disk full", Error),
+            ("error: nil | disk full", Error),
+            ("error=nil but payment was lost, disk full", Error),
             ("error: nil pointer dereference", Error),
             ("error: none of the hosts replied", Error),
             ("error: null value in column \"id\"", Error),

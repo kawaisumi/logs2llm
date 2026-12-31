@@ -42,17 +42,17 @@ pub fn scan_object<'a>(s: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) -> bo
 }
 
 /// The scalar members of the objects that `s` contains in its text, such as
-/// `call returned {"code":1,"data":{"status":"OPEN"}}`: calls `f(path, raw_value)`
-/// with `code` and `data.status`. Returns where the first object begins and the
+/// `call returned {"code":1,"data":{"status":"OPEN"}}`: calls `f(nth, path, raw_value)`
+/// with the number of the object, `code` and `data.status`. Returns where the first object begins and the
 /// last one ends. Looks at two objects, three levels and 32 members.
-pub fn embedded(s: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<std::ops::Range<usize>> {
+pub fn embedded(s: &[u8], mut f: impl FnMut(usize, &[u8], &[u8])) -> Option<std::ops::Range<usize>> {
     let mut found: Option<std::ops::Range<usize>> = None;
     let (mut at, mut left) = (0, 32);
-    for _ in 0..2 {
+    for nth in 0..2 {
         let Some(start) = memmem::find(&s[at..], b"{\"").map(|p| at + p) else { break };
         // Without its end there is nothing to say where the text goes on.
         let Some(end) = value_end(s, start) else { break };
-        members(&s[start..end], &mut Vec::new(), &mut left, &mut f);
+        members(&s[start..end], &mut Vec::new(), &mut left, &mut |k: &[u8], v: &[u8]| f(nth, k, v));
         found = Some(found.map_or(start, |r| r.start)..end);
         at = end;
     }
@@ -208,11 +208,11 @@ mod tests {
         let get = |s: &str| {
             let mut out = Vec::new();
             let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
-            let range = embedded(s.as_bytes(), |k, v| out.push(format!("{}={}", text(k), text(v))));
+            let range = embedded(s.as_bytes(), |n, k, v| out.push(format!("{n}:{}={}", text(k), text(v))));
             (range, out.join(" "))
         };
         let s = r#"a {"code":1,"d":{"s":"x","e":{"f":2,"g":{"h":3}}},"l":[1]} b {"ok":true} c {"no":1}"#;
-        assert_eq!(get(s), (Some(2..s.len() - 11), r#"code=1 d.s="x" d.e.f=2 ok=true"#.into()));
+        assert_eq!(get(s), (Some(2..s.len() - 11), r#"0:code=1 0:d.s="x" 0:d.e.f=2 1:ok=true"#.into()));
         assert_eq!(get(r#"cut {"a":1,"b":{"#), (None, String::new()));
         assert_eq!(get("none {a:1}"), (None, String::new()));
     }

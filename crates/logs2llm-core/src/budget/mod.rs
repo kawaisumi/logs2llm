@@ -223,8 +223,9 @@ fn choose(
             }
         };
     // Bulk is worth more than the details of a problem.
+    let limit = budget.min(used + budget / 3);
     for &i in bulk {
-        upgrade(&mut chosen, &mut used, i, &[Detail::Line], budget);
+        upgrade(&mut chosen, &mut used, i, &[Detail::Line], limit);
     }
     // 2. Key frames for the worst problems, leaving room for the background.
     let limit = if noise > 0 { budget * 17 / 20 } else { budget };

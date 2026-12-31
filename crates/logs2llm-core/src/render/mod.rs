@@ -217,7 +217,7 @@ impl Renderer<'_> {
         let md = self.options.format == Format::Markdown;
         // A reader of the first errors must know when most of the log is not here. Where every line
         // counts, the last one says it.
-        let low = left_out.covered.filter(|c| *c < 50.0 && self.options.max_tokens >= 500).map(|c| self.covers(c));
+        let low = left_out.covered.filter(|c| *c < 50.0 && self.options.max_tokens >= 1000).map(|c| self.covers(c));
         let mut s = self.heading(md, low.as_deref());
         if timeline {
             self.timeline(&mut s);
@@ -363,8 +363,8 @@ impl Renderer<'_> {
                 if far.events > 0 && (diff || cover.is_far(&far)) {
                     let events = if far.events == 1 { "event".into() } else { format!("{} events", far.events) };
                     let mut note = format!(
-                        "Nothing was logged for {} {place} {events} of the {}: an outage or a wrong clock.",
-                        duration(far.gap),
+                        "{} {place} {events} of the {}: an outage or a wrong clock.",
+                        silence(far.gap, far.untimed),
                         if diff { log } else { "log" }
                     );
                     if diff {
@@ -377,23 +377,20 @@ impl Renderer<'_> {
         if !self.report.is_diff {
             let (pauses, usual) = now.own_pauses();
             if !pauses.is_empty() {
-                let each: Vec<String> = pauses
-                    .iter()
-                    .map(|&(at, gap)| format!("{} from {}", duration(gap), time::format(at, true)))
-                    .collect();
-                notes.push(format!(
-                    "Nothing was logged for {}. The next longest pause in this log is {}.",
-                    each.join(" and for "),
-                    duration(usual)
-                ));
+                for (at, gap, untimed) in pauses {
+                    notes.push(format!("{} from {}.", silence(gap, untimed), time::format(at, true)));
+                }
+                if let Some(last) = notes.last_mut() {
+                    *last += &format!(" No other pause in this log is longer than {}.", duration(usual));
+                }
             }
             return notes;
         }
         if let Some((from, gap)) = now.new_pause(base) {
             let usual = duration(base.pause.1);
             notes.push(format!(
-                "Nothing was logged for {} from {}. The longest pause in the baseline is {usual}.",
-                duration(gap),
+                "{} from {}. No pause in the baseline is longer than {usual}.",
+                silence(gap, now.untimed[0]),
                 time::format(from, true)
             ));
         }
@@ -959,6 +956,14 @@ fn longest_run(s: &str, c: char) -> usize {
 
 fn same_day(a: i64, b: i64) -> bool {
     a.div_euclid(86_400_000) == b.div_euclid(86_400_000)
+}
+
+/// "Nothing" is only true when no line stands in the gap, whatever its time.
+fn silence(gap: i64, untimed: u64) -> String {
+    match untimed {
+        0 => format!("Nothing was logged for {}", duration(gap)),
+        n => format!("No line has a known time for {} (lines without one: {n})", duration(gap)),
+    }
 }
 
 fn duration(ms: i64) -> String {

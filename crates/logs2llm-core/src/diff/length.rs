@@ -7,39 +7,46 @@ const MAX_BUCKETS: usize = 4096;
 /// Counts events by time in a limited number of buckets. The first and the last
 /// time alone say little: one line with a wrong clock moves them by hours.
 pub struct Length {
-    buckets: BTreeMap<i64, u64>,
+    /// Events, and how many without a time followed the last of them.
+    buckets: BTreeMap<i64, (u64, u64)>,
     /// Milliseconds per bucket.
     width: i64,
     /// The bucket of the last event, which is almost always the one of the next.
     last: (i64, u64),
+    untimed: u64,
 }
 
 impl Default for Length {
     fn default() -> Self {
-        Length { buckets: BTreeMap::new(), width: 1000, last: (0, 0) }
+        Length { buckets: BTreeMap::new(), width: 1000, last: (0, 0), untimed: 0 }
     }
 }
 
 impl Length {
-    pub fn add(&mut self, ts: i64) {
+    /// An event that is not `timed` got the time of the one before. It proves that something was
+    /// logged after that.
+    pub fn add(&mut self, ts: i64, timed: bool) {
         let bucket = ts.div_euclid(self.width);
         if bucket != self.last.0 {
             self.store();
             self.last.0 = ts.div_euclid(self.width);
         }
         self.last.1 += 1;
+        self.untimed = if timed { 0 } else { self.untimed + 1 };
     }
 
     fn store(&mut self) {
         let (bucket, n) = std::mem::take(&mut self.last);
         if n > 0 {
-            *self.buckets.entry(bucket).or_default() += n;
+            let entry = self.buckets.entry(bucket).or_default();
+            *entry = (entry.0 + n, entry.1.max(self.untimed));
         }
         while self.buckets.len() > MAX_BUCKETS {
             self.width *= 2;
             let mut wide = BTreeMap::new();
             for (bucket, n) in std::mem::take(&mut self.buckets) {
-                *wide.entry(bucket.div_euclid(2)).or_default() += n;
+                let entry: &mut (u64, u64) = wide.entry(bucket.div_euclid(2)).or_default();
+                *entry = (entry.0 + n.0, n.1);
             }
             self.buckets = wide;
         }
@@ -47,7 +54,9 @@ impl Length {
 
     pub fn measure(mut self) -> Cover {
         self.store();
-        let mut all: Vec<(i64, u64)> = self.buckets.into_iter().collect();
+        let untimed = std::mem::take(&mut self.buckets);
+        let after = |bucket: i64| untimed.get(&bucket).map_or(0, |b| b.1);
+        let mut all: Vec<(i64, u64)> = untimed.iter().map(|(at, n)| (*at, n.0)).collect();
         let total: u64 = all.iter().map(|b| b.1).sum();
         let mut spare = if total >= 20 { (total / 100).max(1) } else { 0 };
         let mut cover = Cover::default();
@@ -56,7 +65,9 @@ impl Length {
             let (cut, n) = far_tail(&all, spare);
             if n > 0 {
                 let far = if turn % 2 == 0 { &mut cover.after } else { &mut cover.before };
-                *far = Far { events: far.events + n, gap: (all[cut].0 - all[cut - 1].0).saturating_mul(self.width) };
+                let untimed = after(if turn % 2 == 0 { all[cut - 1].0 } else { -all[cut].0 });
+                let gap = (all[cut].0 - all[cut - 1].0).saturating_mul(self.width);
+                *far = Far { events: far.events + n, gap, untimed };
             }
             all.truncate(cut);
             all.reverse();
@@ -70,8 +81,9 @@ impl Length {
         let mut pauses: Vec<(i64, i64)> = all.windows(2).map(|w| (w[0].0, w[1].0 - w[0].0)).collect();
         pauses.sort_unstable_by_key(|p| std::cmp::Reverse(p.1));
         let places = std::iter::once(&mut cover.pause).chain(&mut cover.next_pauses);
-        for (to, (at, gap)) in places.zip(pauses) {
+        for ((to, lines), (at, gap)) in places.zip(&mut cover.untimed).zip(pauses) {
             *to = (at.saturating_mul(self.width), gap.saturating_mul(self.width));
+            *lines = after(at);
         }
         cover
     }
@@ -91,6 +103,8 @@ pub struct Cover {
     pub pause: (i64, i64),
     /// Those that come after it, by length.
     pub next_pauses: [(i64, i64); 3],
+    /// Events without a known time in each of these pauses.
+    pub untimed: [u64; 4],
     pub events: u64,
 }
 
@@ -99,6 +113,8 @@ pub struct Far {
     pub events: u64,
     /// The time between them and the rest.
     pub gap: i64,
+    /// Events without a known time in the gap.
+    pub untimed: u64,
 }
 
 impl Cover {
@@ -113,7 +129,7 @@ impl Cover {
 
     /// Up to three pauses that nothing else in the same log comes close to, in
     /// order of time, and the longest of the others.
-    pub fn own_pauses(&self) -> (Vec<(i64, i64)>, i64) {
+    pub fn own_pauses(&self) -> (Vec<(i64, i64, u64)>, i64) {
         let [a, b, c] = self.next_pauses;
         let p = [self.pause, a, b, c];
         for n in 1..p.len() {
@@ -121,7 +137,7 @@ impl Cover {
             // Several pauses of the same length are a schedule: nights, or a job that runs each hour.
             let schedule = n > 1 && long * 10 >= p[0].1 * 9;
             if self.events >= 50 && long >= 300_000 && long >= 10 * usual && !schedule {
-                let mut found = p[..n].to_vec();
+                let mut found: Vec<_> = (0..n).map(|i| (p[i].0, p[i].1, self.untimed[i])).collect();
                 found.sort_unstable();
                 return (found, usual);
             }
@@ -161,7 +177,7 @@ mod tests {
 
     fn measure(times: impl Iterator<Item = i64>) -> (i64, u64) {
         let mut l = Length::default();
-        times.for_each(|t| l.add(t));
+        times.for_each(|t| l.add(t, true));
         let c = l.measure();
         (c.length, c.before.events + c.after.events)
     }
@@ -191,7 +207,7 @@ mod tests {
     fn pauses_are_measured() {
         let cover = |times: &mut dyn Iterator<Item = i64>| {
             let mut l = Length::default();
-            times.for_each(|t| l.add(t * 1000));
+            times.for_each(|t| l.add(t * 1000, true));
             l.measure()
         };
         let base = cover(&mut (0..3600));
@@ -199,7 +215,7 @@ mod tests {
         let down = cover(&mut (0..3600).filter(|s| !(600..1800).contains(s)));
         assert_eq!(down.new_pause(&base), Some((599_000, 1_201_000)));
         let late = cover(&mut (0..300).chain(3500..3503));
-        assert_eq!(late.after, Far { events: 3, gap: 3_201_000 });
+        assert_eq!(late.after, Far { events: 3, gap: 3_201_000, untimed: 0 });
         // Fifteen minutes in a day, when nothing else stops for more than a few seconds.
         let day = cover(&mut (0..86_400).step_by(5));
         let down = cover(&mut (0..86_400).step_by(5).filter(|s| !(40_000..40_900).contains(s)));
@@ -210,14 +226,14 @@ mod tests {
         assert_eq!(cover(&mut (0..4).flat_map(|h| (0..40).map(move |s| h * 3600 + s))).own_pauses().0, []);
         assert_eq!(cover(&mut (0..4).flat_map(|d| (0..9000).map(move |s| d * 86_400 + s * 4))).own_pauses().0, []);
         let early = cover(&mut (0..1).chain(5000..5300));
-        assert_eq!(early.before, Far { events: 1, gap: 5_000_000 });
+        assert_eq!(early.before, Far { events: 1, gap: 5_000_000, untimed: 0 });
     }
 
     #[test]
     fn memory_is_limited() {
         let mut l = Length::default();
         for i in 0..200_000 {
-            l.add(i * 7_000_000);
+            l.add(i * 7_000_000, true);
         }
         assert!(l.buckets.len() <= MAX_BUCKETS);
         assert!((l.measure().length / (200_000 * 7_000) - 1000).abs() <= 1);

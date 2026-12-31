@@ -98,7 +98,8 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
   configuration, are ranked next to the errors, whatever their level.
 - **Background noise last.** Errors that occur at a steady pace all along rank below the ones that began later.
 - **The bulk.** Messages that make up at least 5% of the log get a line each, whatever their level.
-- **What is left out.** `This report covers 38% of the events.` stands in the heading when it is less than half. The last line
+- **What is left out.** `This report covers 38% of the events.` stands in the heading when it is less than half and the
+  limit is 1000 tokens or more. The last line
   counts the omitted templates and the kinds of errors among them, and from 2000 tokens on it names the largest.
 - **Pauses** of at least five minutes that nothing else in the log comes close to: `Nothing was logged for 15m2s from ...`.
 - **Where.** `all from pod cart-x2x7k (26% of all events)` appears when one pod, host or upstream stands out.

@@ -325,12 +325,13 @@ impl Analyzer {
         }
         // A crash rarely prints a time. The line before it is close enough.
         // One with a time that nobody believes has none.
+        let timed = e.ts.is_some();
         self.last_ts = e.ts.or(self.last_ts);
         e.ts = self.last_ts.filter(|_| !stray);
         self.events[side as usize] += 1;
         let mut bucket = None;
         if let Some(ts) = e.ts {
-            self.lengths[side as usize].add(ts);
+            self.lengths[side as usize].add(ts, timed);
         }
         if side == Side::Incident {
             self.levels[e.level as usize] += 1;
@@ -507,22 +508,24 @@ impl Analyzer {
         }
         // A JSON line without a message is shown whole, and its fields are known.
         let whole = e.json.is_some() && head.starts_with(b"{");
-        let inside = if whole { None } else { json::embedded(head, |_, _| {}) };
+        let inside = if whole { None } else { json::embedded(head, |_, _, _| {}) };
         if let Some(inside) = &inside {
             // What is shown must still be there when the message is redacted as a whole.
             let safe = OnceCell::new();
-            json::embedded(head, |path, raw| {
+            json::embedded(head, |nth, path, raw| {
                 let last = path.rsplit(|b| *b == b'.').next().unwrap_or(path);
                 let secret = path.split(|b| *b == b'.').any(redact::is_secret_key);
                 if raw == b"null" || text::tracks_one_event(last) || config.redact && secret {
                     return;
                 }
                 let value = json::unquote(raw);
-                let key = hash_bytes(path).rotate_left(9) | 1 << 63;
+                let key = hash_bytes(path).rotate_left(9 + nth as u32) | 1 << 63;
                 let number = slots::measure(value);
                 let unit = number.map_or("", |n| n.1);
                 let Some(at) = slot(slots, key, hint, || {
-                    (display(&String::from_utf8_lossy(&redact_with(config, path))), unit.to_string(), false)
+                    let name = display(&String::from_utf8_lossy(&redact_with(config, path)));
+                    // A request and its reply can use the same names.
+                    (if nth > 0 { format!("{name} (2nd JSON)") } else { name }, unit.to_string(), false)
                 }) else {
                     return;
                 };
@@ -534,13 +537,14 @@ impl Analyzer {
                         let mut known = Vec::new();
                         if !checked && config.redact {
                             if let Cow::Owned(clean) = redact_message(config, head) {
-                                json::embedded(&clean, |k, v| known.push((k.to_vec(), v.to_vec())));
+                                json::embedded(&clean, |n, k, v| known.push((n, k.to_vec(), v.to_vec())));
                                 return Some(known);
                             }
                         }
                         None
                     });
-                    let safe = known.as_ref().is_none_or(|all| all.iter().any(|(k, v)| k == path && v == raw));
+                    let safe =
+                        known.as_ref().is_none_or(|all| all.iter().any(|(n, k, v)| *n == nth && k == path && v == raw));
                     field_text(config, last, raw).filter(|_| safe)
                 });
                 hint = at + 1;

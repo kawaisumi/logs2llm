@@ -945,7 +945,9 @@ fn wrapped_end(s: &[u8], start: usize, mut end: usize) -> usize {
 
 /// `Done`, `FATAL`, `NullPointerException`, `Worker12`, `src/main` or `1200`, not the end of base64.
 fn names_something(s: &[u8]) -> bool {
-    if s.iter().all(u8::is_ascii_uppercase) {
+    // `ORA01017`
+    let capitals = s.iter().take_while(|b| b.is_ascii_uppercase()).count();
+    if capitals > 0 && s[capitals..].iter().all(u8::is_ascii_digit) {
         return true;
     }
     // `OutOfMemoryError`: every capital starts a word, and chance rarely leaves words that long.
@@ -955,7 +957,8 @@ fn names_something(s: &[u8]) -> bool {
             b'/' | b'0'..=b'9' => {}
             _ if !b.is_ascii_alphabetic() => return false,
             _ if i == 0 || !s[i - 1].is_ascii_alphabetic() || b.is_ascii_uppercase() => {
-                if length < 2 {
+                // The S of `S3Denied` is a word, the capitals of chance are not.
+                if length < 2 && !s[i - 1].is_ascii_digit() {
                     return false;
                 }
                 (words, letters, length) = (words + 1, letters + 1, 1);
@@ -2211,6 +2214,9 @@ mod tests {
                         "Shutdown complete",
                         "Err0 now",
                         "Worker12 started",
+                        "ORA01017",
+                        "E1234567",
+                        "S3Denied",
                         "at com.a.B(C.java:1)",
                         "ERROR disk full",
                         "{\"a\":1}",
