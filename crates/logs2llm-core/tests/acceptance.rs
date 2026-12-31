@@ -1046,3 +1046,50 @@ fn values_of_json_in_the_message_are_counted() {
     let out = render(&diff(&calm.repeat(2), &log.replace(":89,", ":1170,")), 1000, Format::Text);
     assert!(out.contains("1170"), "{out}");
 }
+
+/// A report of the first few templates must not look like a report of the whole log.
+#[test]
+fn reports_say_how_much_they_cover() {
+    let word =
+        |i: usize| (0..6).map(|k| (b'a' + (i * 7919 + k * k * 31 + (i >> k)) as u8 % 26) as char).collect::<String>();
+    let mut log = String::new();
+    for i in 0..9000 {
+        let k = if i % 2 == 0 { i / 2 % 40 } else { i % 300 };
+        let _ = writeln!(
+            log,
+            "{} INFO {} {} {} {} moved {i}",
+            stamp(i / 5),
+            word(k),
+            word(k + 7),
+            word(k * 3),
+            word(k * 5 + 2)
+        );
+    }
+    let r = analyze(log.as_bytes());
+    assert!(r.templates.len() > 100, "{}", r.templates.len());
+    for max in [1000, 4000] {
+        for format in [Format::Markdown, Format::Text] {
+            let out = render(&r, max, format);
+            let line = out.lines().find(|l| l.starts_with("This report covers")).unwrap_or_else(|| panic!("{out}"));
+            // The number is what the omitted events leave.
+            let left =
+                out.split(" more templates (").nth(1).and_then(|s| s.split(' ').next()?.parse::<u64>().ok()).unwrap();
+            let percent = (r.events - left) * 100 / r.events;
+            assert!(line.contains(&format!("covers {percent}% of")), "{line} {left}");
+            assert!(out.lines().position(|l| l == line).unwrap() < 5, "{out}");
+        }
+        let json: serde_json::Value = serde_json::from_str(&render(&r, max, Format::Json)).unwrap();
+        let covered = json["covered_percent"].as_f64().unwrap();
+        let left = json["omitted_events"].as_f64().unwrap();
+        assert!((covered - (100.0 - left * 100.0 / r.events as f64)).abs() < 0.11, "{covered} {left}");
+    }
+    assert!(render(&r, 4000, Format::Text).contains(" The largest: INFO x"));
+    // Everything is there, or it is a diff: nothing to say.
+    let short = analyze("INFO request served in 5ms\n".repeat(9000).as_bytes());
+    for out in [render(&short, 1000, Format::Text), render(&diff(&log, &log), 1000, Format::Text)] {
+        assert!(!out.contains("This report covers"), "{out}");
+    }
+    // Errors that found no room are counted by kind.
+    let errors = render(&analyze(service_log(20_000, 40).as_bytes()), 1000, Format::Text);
+    assert!(errors.contains(" kinds of ERROR) did not fit"), "{errors}");
+}

@@ -107,6 +107,16 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     }
 }
 
+struct LeftOut<'a> {
+    templates: usize,
+    events: u64,
+    /// Kinds of errors among them.
+    errors: Vec<(Level, usize)>,
+    /// The percentage of the events that the report tells about, when it is not all of them.
+    covered: Option<f64>,
+    largest: Vec<&'a TemplateReport>,
+}
+
 struct Renderer<'a> {
     report: &'a Report,
     options: &'a RenderOptions,
@@ -200,13 +210,15 @@ impl Renderer<'_> {
             rest.iter().for_each(|&i| hidden[i] = true);
         }
         items.iter().for_each(|x| hidden[x.0] = false);
-        let omitted = hidden.iter().filter(|h| **h).count();
-        let hidden_events: u64 = r.templates.iter().zip(&hidden).filter(|x| *x.1).map(|x| x.0.count).sum();
+        let left_out = self.left_out(&hidden);
         if self.options.format == Format::Json {
-            return self.json(items, excerpt, timeline, omitted, hidden_events);
+            return self.json(items, excerpt, timeline, &left_out);
         }
         let md = self.options.format == Format::Markdown;
-        let mut s = self.heading(md);
+        // A reader of the first errors must know when most of the log is not here. Where every line
+        // counts, the last one says it.
+        let low = left_out.covered.filter(|c| *c < 50.0 && self.options.max_tokens >= 500).map(|c| self.covers(c));
+        let mut s = self.heading(md, low.as_deref());
         if timeline {
             self.timeline(&mut s);
         }
@@ -228,13 +240,61 @@ impl Renderer<'_> {
                 s.push_str(&self.item(*i, *d, 0));
             }
         }
-        if omitted > 0 {
-            let _ = writeln!(s, "\n{omitted} more templates ({hidden_events} events) did not fit the token budget.");
+        if left_out.templates > 0 {
+            let _ = write!(s, "\n{} more templates ({} events", left_out.templates, left_out.events);
+            // The heading has said it already when it is most of them.
+            if let (None, Some(c)) = (&low, left_out.covered) {
+                let _ = match 100.0 - c {
+                    p if p < 1.0 => write!(s, ", less than 1%"),
+                    p if p > 99.0 => write!(s, ", more than 99%"),
+                    p => write!(s, ", {}%", p.ceil()),
+                };
+            }
+            for (level, n) in &left_out.errors {
+                let _ = write!(s, ", {n} kinds of {}", level.label());
+            }
+            s.push_str(") did not fit the token budget.");
+            if !left_out.largest.is_empty() {
+                let each = left_out.largest.iter().map(|t| {
+                    let text = clip(&t.template.replace(['\n', '\t'], " "), 80);
+                    format!("{} x{} {}", t.level.label(), t.count, code(&text, md))
+                });
+                let _ = write!(s, " The largest: {}", each.collect::<Vec<_>>().join("; "));
+            }
+            s.push('\n');
         }
         s
     }
 
-    fn heading(&self, md: bool) -> String {
+    fn covers(&self, percent: f64) -> String {
+        let of = if self.report.filtered { "the events at or above the requested level" } else { "the events" };
+        match percent {
+            p if p < 1.0 => format!("This report covers less than 1% of {of}."),
+            p => format!("This report covers {}% of {of}.", p.floor()),
+        }
+    }
+
+    /// What a report without the `hidden` templates does not tell.
+    fn left_out(&self, hidden: &[bool]) -> LeftOut<'_> {
+        let r = self.report;
+        let mut all: Vec<&TemplateReport> = r.templates.iter().zip(hidden).filter(|x| *x.1).map(|x| x.0).collect();
+        let events: u64 = all.iter().map(|t| t.count).sum();
+        let kinds = |level| (level, all.iter().filter(|t| t.level == level).count());
+        let errors = [Level::Fatal, Level::Error].map(kinds).into_iter().filter(|x| x.1 > 0).collect();
+        // A diff lists what changed, which says nothing about the share of the log.
+        let total: u64 = r.templates.iter().map(|t| t.count).sum();
+        // The line for everything over the limit of templates counts messages without telling them.
+        let nameless: u64 = r.templates.iter().zip(hidden).filter(|x| x.0.overflow && !*x.1).map(|x| x.0.count).sum();
+        let covered = (!r.is_diff && total > 0 && events + nameless > 0)
+            .then(|| (total - events - nameless) as f64 * 100.0 / total as f64);
+        let templates = all.len();
+        all.retain(|t| !r.is_diff && self.options.max_tokens >= 2000 && t.count >= 10 && t.count * 200 >= total);
+        all.sort_by_key(|t| std::cmp::Reverse(t.count));
+        all.truncate(3);
+        LeftOut { templates, events, errors, covered, largest: all }
+    }
+
+    fn heading(&self, md: bool, coverage: Option<&str>) -> String {
         let r = self.report;
         let mut s = String::new();
         let title = if r.is_diff { "Log diff" } else { "Log digest" };
@@ -264,6 +324,9 @@ impl Renderer<'_> {
         }
         if let Some(at) = r.onset {
             let _ = writeln!(s, "Errors began or jumped around {}.", time::format(at, true));
+        }
+        if let Some(coverage) = coverage {
+            let _ = writeln!(s, "{coverage}");
         }
         let notes = self.notes();
         for note in &notes {
@@ -580,14 +643,7 @@ impl Renderer<'_> {
         Value::Object(m)
     }
 
-    fn json(
-        &self,
-        items: &[(usize, Detail)],
-        excerpt: &[&ExcerptLine],
-        timeline: bool,
-        omitted: usize,
-        hidden: u64,
-    ) -> String {
+    fn json(&self, items: &[(usize, Detail)], excerpt: &[&ExcerptLine], timeline: bool, left_out: &LeftOut) -> String {
         let r = self.report;
         let levels: Map<String, Value> = r.levels.iter().map(|(l, n)| (l.label().to_lowercase(), json!(n))).collect();
         let mut m = Map::new();
@@ -628,8 +684,28 @@ impl Renderer<'_> {
                 .collect();
             m.insert("errors_over_time".into(), json!(rows));
         }
-        m.insert("omitted_templates".into(), json!(omitted));
-        m.insert("omitted_events".into(), json!(hidden));
+        if let Some(c) = left_out.covered {
+            m.insert("covered_percent".into(), json!((c * 10.0).floor() / 10.0));
+        } else if !r.is_diff {
+            m.insert("covered_percent".into(), json!(100));
+        }
+        m.insert("omitted_templates".into(), json!(left_out.templates));
+        m.insert("omitted_events".into(), json!(left_out.events));
+        if !left_out.errors.is_empty() {
+            let kinds: Map<String, Value> =
+                left_out.errors.iter().map(|(l, n)| (l.label().to_lowercase(), json!(n))).collect();
+            m.insert("omitted_kinds".into(), Value::Object(kinds));
+        }
+        if !left_out.largest.is_empty() {
+            let each: Vec<Value> = left_out
+                .largest
+                .iter()
+                .map(|t| {
+                    json!({"level": t.level.label().to_lowercase(), "count": t.count, "template": clip(&t.template, 80)})
+                })
+                .collect();
+            m.insert("largest_omitted".into(), json!(each));
+        }
         // One template per line keeps the output readable and easy to diff.
         let mut s = Value::Object(m).to_string();
         s.pop();
