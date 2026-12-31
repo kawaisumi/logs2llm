@@ -69,6 +69,16 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
             "json error",
             format!("{{\"level\":\"error\",\"msg\":\"x\",\"err\":{{\"message\":{json},\"stack\":{json}}}}}\n"),
         ),
+        ("long json field", format!("{{\"level\":\"error\",\"msg\":\"x\",\"detail\":{}}}\n", {
+            serde_json::to_string(&format!("{line}\n{pad}")).unwrap()
+        })),
+        ("long json field over lines", format!("{{\"level\":\"error\",\"msg\":\"x\",\"detail\":{}}}\n", {
+            serde_json::to_string(&format!("{}\n{pad}", line.replacen('=', "=\n", 1).replacen(": ", ":\n", 1))).unwrap()
+        })),
+        ("last line of a long json field", format!("{{\"level\":\"error\",\"msg\":\"x\",\"detail\":{}}}\n", {
+            serde_json::to_string(&format!("Traceback (most recent call last):\n  {}\nE: {line}", &pad[..300])).unwrap()
+        })),
+        ("name of a long json field", format!("{{\"level\":\"error\",\"msg\":\"x\",{json}:[\"{pad}\"]}}\n")),
         ("unknown json", format!("{{\"foo\":{json}}}\n")),
         ("docker", format!("{{\"log\":{json},\"stream\":\"stderr\"}}\n")),
         ("wildcard value", {
@@ -362,4 +372,23 @@ fn core_has_no_network_file_or_process_access() {
         }
     });
     assert!(seen > 10);
+}
+
+/// The limit of a long field can fall on any character of a secret.
+#[test]
+fn a_long_field_is_redacted_before_it_is_cut() {
+    for (at, (name, text, secret)) in (150..=200).flat_map(|at| cases().into_iter().map(move |c| (at, c))) {
+        let text =
+            format!("{} {} {}", &"some words ".repeat(20)[..at], text.replacen("@@", &secret, 1), "end ".repeat(60));
+        let value = serde_json::to_string(&text).unwrap();
+        let mut a = Analyzer::new(Config::default());
+        a.feed_side(format!("{{\"level\":\"error\",\"msg\":\"x\",\"d\":{value}}}\n").as_bytes(), Side::Incident)
+            .unwrap();
+        let out = a.finish().templates[0].long_fields.clone();
+        // Six characters are a piece of the secret, unless the text around it has them, too.
+        let known = text.replacen(&secret, "", 1);
+        for piece in secret.as_bytes().windows(6).filter_map(|p| std::str::from_utf8(p).ok()) {
+            assert!(!out.contains(piece) || known.contains(piece), "{name} at {at}: {out}");
+        }
+    }
 }

@@ -982,3 +982,36 @@ fn bulk_messages_are_listed() {
         }
     }
 }
+
+/// A long field is shortened or named. It never vanishes.
+#[test]
+fn long_json_fields_do_not_vanish() {
+    let trace = format!("com.shop.OrderException: stock is gone\\n{}", "\\tat com.shop.A.b(A.java:1)\\n".repeat(30));
+    let python = format!("Traceback (most recent call last):\\n{}KeyError: 'sku'", "  File x, line 1\\n".repeat(30));
+    let list = format!("[{}1]", "1,".repeat(200));
+    let line = |level: &str| {
+        format!(
+            r#"{{"level":"{level}","msg":"pay","order":7,"detail":"{trace}","py":"{python}","items":{list},"body":"{}"}}"#,
+            "word ".repeat(100)
+        )
+    };
+    for format in [Format::Markdown, Format::Text, Format::Json] {
+        let mut r = analyze(line("error").as_bytes());
+        (r.original, r.original_compact) = (None, None);
+        let out = render(&r, 1000, format);
+        for want in ["order=7", "OrderException: stock is gone …", "py=KeyError: 'sku' …", "word…", "not shown: items"]
+        {
+            assert!(out.contains(want), "{want}: {out}");
+        }
+        assert!(!out.contains("……") && !out.contains("… …"), "{out}");
+        let mut r = analyze(line("info").as_bytes());
+        (r.original, r.original_compact) = (None, None);
+        let out = render(&r, 1000, format);
+        assert!(out.contains("not shown: detail, py, items, body") && !out.contains("stock is gone"), "{out}");
+    }
+    // Many of them take no more than a line.
+    let many: Vec<String> = (0..500).map(|i| format!("\"k{i}\":{list}")).collect();
+    let r = analyze(format!("{{\"level\":\"error\",\"msg\":\"x\",{}}}", many.join(",")).as_bytes());
+    let out = &r.templates[0].long_fields;
+    assert!(out.contains("not shown: k0, k1,") && out.contains(" more") && out.len() < 200, "{out}");
+}

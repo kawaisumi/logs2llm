@@ -501,6 +501,9 @@ impl Renderer<'_> {
         if !t.fields.is_empty() {
             let _ = write!(block, "\n{}", clip(&t.fields, if full { 400 } else { 160 }));
         }
+        if !t.long_fields.is_empty() {
+            let _ = write!(block, "\n{}", clip(&t.long_fields, if full { 1000 } else { 300 }));
+        }
         if detail >= Detail::Key {
             for l in fold(&t.stack, full) {
                 block.push('\n');
@@ -566,6 +569,9 @@ impl Renderer<'_> {
             m.insert("sample".into(), json!(clip(&t.sample, if full { 1500 } else { 500 })));
             if !t.fields.is_empty() {
                 m.insert("fields".into(), json!(clip(&t.fields, 400)));
+            }
+            if !t.long_fields.is_empty() {
+                m.insert("long_fields".into(), json!(clip(&t.long_fields, 1000)));
             }
         }
         if detail >= Detail::Key && !t.stack.is_empty() {
@@ -859,7 +865,11 @@ fn excerpt_block(excerpt: &[&ExcerptLine], total: u64, md: bool) -> String {
 
 /// A single short event without a stack. One line can show all of it.
 fn fits_one_line(t: &TemplateReport) -> bool {
-    t.count + t.baseline_count == 1 && t.stack.is_empty() && t.fields.is_empty() && t.sample.len() <= 240
+    t.count + t.baseline_count == 1
+        && t.stack.is_empty()
+        && t.fields.is_empty()
+        && t.long_fields.is_empty()
+        && t.sample.len() <= 240
 }
 
 fn longest_run(s: &str, c: char) -> usize {

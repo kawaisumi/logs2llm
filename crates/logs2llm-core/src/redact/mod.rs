@@ -907,7 +907,7 @@ fn wrapped_end(s: &[u8], start: usize, mut end: usize) -> usize {
     loop {
         // A line break, also one that was escaped more than once.
         let mut gap = 0;
-        for name in [b'r', b'n'] {
+        for name in *b"rn" {
             let slashes = s[end + gap..].iter().take(9).take_while(|b| **b == b'\\').count();
             let raw = if name == b'r' { b'\r' } else { b'\n' };
             match s.get(end + gap + slashes) {

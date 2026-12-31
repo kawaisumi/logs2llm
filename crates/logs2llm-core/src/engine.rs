@@ -64,6 +64,7 @@ struct Sample {
     head: String,
     body: String,
     fields: String,
+    long_fields: String,
 }
 
 struct Stats {
@@ -136,6 +137,8 @@ pub struct TemplateReport {
     pub stack: String,
     /// Remaining JSON fields of the sample, as `key=value`.
     pub fields: String,
+    /// Fields too long for `fields`: the first line of a text, and the names of those left out.
+    pub long_fields: String,
     /// What the variable parts contained, most telling first.
     pub values: Vec<FieldReport>,
     /// A likely cause: rare, and seen this many milliseconds before the errors began.
@@ -604,23 +607,46 @@ impl Analyzer {
     fn sample(&self, e: &Event) -> Sample {
         let max_body = if e.level >= Level::Warn || e.level == Level::Unknown { MAX_BODY } else { 512 };
         let mut fields = String::new();
+        let mut long_fields = String::new();
+        let mut unshown = Unshown::default();
         if let Some(raw) = e.json {
-            json::scan_object(raw, |k, v| {
+            let complete = json::scan_object(raw, |k, v| {
                 let shown = HEADER_FIELDS.contains(&k);
                 let empty = matches!(v, b"null" | b"\"\"" | b"{}" | b"[]") || k == b"t" && v[0] == b'{';
-                if shown || empty || v.len() > 240 || k.len() > 96 || fields.len() > 500 {
+                if shown || empty {
                     return;
                 }
-                let value = field_text(&self.config, k, v)
-                    .filter(|_| !(self.config.redact && redact::is_value(k) && redact::names_secret(raw)))
-                    .unwrap_or_else(|| "<REDACTED>".into());
-                if !fields.is_empty() {
-                    fields.push(' ');
+                let name = || display(&String::from_utf8_lossy(&self.redact(k)));
+                let long = v.len() > 240;
+                let text = v[0] == b'"' && e.level >= Level::Warn && long_fields.len() < 600;
+                if k.len() > 96 || fields.len() > 500 || long && !text {
+                    unshown.add(|| if k.len() > 96 { String::new() } else { name() });
+                    return;
                 }
-                fields.push_str(&display(&String::from_utf8_lossy(&self.redact(k))));
-                fields.push('=');
-                fields.push_str(&value);
+                let secret = self.config.redact && redact::is_value(k) && redact::names_secret(raw);
+                let value = match long {
+                    _ if secret => None,
+                    true => first_line(&self.config, k, v),
+                    false => field_text(&self.config, k, v),
+                };
+                let value = value.unwrap_or_else(|| "<REDACTED>".into());
+                // The same trace under a second name.
+                let text = value.trim_end_matches(['…', ' ']).as_bytes();
+                if long && [e.head, e.body].iter().any(|s| memchr::memmem::find(s, text).is_some()) {
+                    return unshown.add(name);
+                }
+                let to = if long { &mut long_fields } else { &mut fields };
+                if !to.is_empty() {
+                    to.push(' ');
+                }
+                to.push_str(&name());
+                to.push('=');
+                to.push_str(&value);
             });
+            if !complete {
+                unshown.add(|| "what was cut from the line".into());
+            }
+            unshown.finish(&mut long_fields);
         } else if !e.inline {
             for (k, v) in e.fields {
                 let value = field_text(&self.config, k, v).unwrap_or_else(|| "<REDACTED>".into());
@@ -644,7 +670,7 @@ impl Analyzer {
             fields = format!("{k}={value}{sep}{fields}");
         }
         if e.body.is_empty() {
-            return Sample { head: self.text(e.head, MAX_HEAD), body: String::new(), fields };
+            return Sample { head: self.text(e.head, MAX_HEAD), body: String::new(), fields, long_fields };
         }
         // Together, because a name at the end of the message can belong to a value below.
         let joint = [e.head, b"\n", e.body].concat();
@@ -652,7 +678,7 @@ impl Analyzer {
         let split = memchr::memchr(b'\n', &clean).unwrap_or(clean.len());
         let show = |s: &[u8], max| display(&String::from_utf8_lossy(clip_middle(s, max, &mut Vec::new())));
         let body = clean.get(split + 1..).unwrap_or_default();
-        Sample { head: show(&clean[..split], MAX_HEAD), body: show(body, max_body), fields }
+        Sample { head: show(&clean[..split], MAX_HEAD), body: show(body, max_body), fields, long_fields }
     }
 
     pub fn finish(self) -> Report {
@@ -826,6 +852,7 @@ impl Analyzer {
                 sample: s.sample.head,
                 stack: s.sample.body,
                 fields: s.sample.fields,
+                long_fields: s.sample.long_fields,
                 values,
                 before_onset,
                 shifts,
@@ -945,6 +972,59 @@ fn field_text(config: &Config, key: &[u8], raw: &[u8]) -> Option<String> {
     let clean = if config.redact { redact::redact_line(&decoded) } else { Cow::Borrowed(&decoded[..]) };
     let text = display(&String::from_utf8_lossy(&clean)).replace(['\n', '\t'], " ");
     Some(stack::clip(&text, 2 * MAX_VALUE))
+}
+
+/// The first line of a long field. For a stack trace that is the message, or the
+/// last line where Python wrote it. The whole value is redacted before it is cut.
+fn first_line(config: &Config, key: &[u8], raw: &[u8]) -> Option<String> {
+    if config.redact && redact::is_secret_key(key) {
+        return None;
+    }
+    let decoded = json::decode(raw);
+    let clean = if config.redact { redact::redact_line(&decoded) } else { Cow::Borrowed(&decoded[..]) };
+    let clean = clean.trim_ascii();
+    let mut lines = clean.split(|&b| b == b'\n');
+    let mut line = lines.next().unwrap_or_default();
+    let mut more = lines.next().is_some();
+    if line.starts_with(b"Traceback (") {
+        line = clean.rsplit(|&b| b == b'\n').find(|l| l.first().is_some_and(|b| *b > b' ')).unwrap_or(line);
+        more = true;
+    }
+    let text = display(&String::from_utf8_lossy(line)).replace(['\n', '\t'], " ");
+    let short = stack::clip(text.trim_end(), 200);
+    Some(if more && short.len() == text.trim_end().len() { short + " …" } else { short })
+}
+
+/// Names of fields that a sample leaves out.
+#[derive(Default)]
+struct Unshown {
+    names: Vec<String>,
+    more: usize,
+}
+
+impl Unshown {
+    fn add(&mut self, name: impl FnOnce() -> String) {
+        if self.names.len() < 10 {
+            let name = name();
+            if !name.is_empty() {
+                return self.names.push(name);
+            }
+        }
+        self.more += 1;
+    }
+
+    fn finish(self, to: &mut String) {
+        if self.names.is_empty() && self.more == 0 {
+            return;
+        }
+        let sep = if to.is_empty() { "" } else { " | " };
+        let more = match (self.more, self.names.is_empty()) {
+            (0, _) => String::new(),
+            (n, true) => format!("{n} fields"),
+            (n, false) => format!(" and {n} more"),
+        };
+        to.push_str(&format!("{sep}not shown: {}{more}", self.names.join(", ")));
+    }
 }
 
 /// Shortens the long quoted parts of an access log entry, which name browsers
