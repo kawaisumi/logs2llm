@@ -639,6 +639,8 @@ fn time_grows_linearly() {
         "password:\n  \"@\n",
         "1.1.1.1 - - [01/May/2026:10:00:00 +0000] \"GET / HTTP/1.1\" 500 1 \"-\" \"@\"\n",
         "fail: A.B[0]\n      @\n",
+        "INFO got {\"a\":\"x\",\"b\":{\"c\":\"@\"}} in 3ms\n",
+        "{\"level\":\"error\",\"msg\":\"x\",\"detail\":\"@\"}\n",
     ];
     let pem = ["BEGIN", "END"].map(|s| format!("-----{s} PRIVATE KEY----- "));
     // Each kind of name has rules of its own for where its value ends.

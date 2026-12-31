@@ -1015,3 +1015,34 @@ fn long_json_fields_do_not_vanish() {
     let out = &r.templates[0].long_fields;
     assert!(out.contains("not shown: k0, k1,") && out.contains(" more") && out.len() < 200, "{out}");
 }
+
+/// The code of a reply says whether it failed, also when the reply is part of the message.
+#[test]
+fn values_of_json_in_the_message_are_counted() {
+    let mut log = String::new();
+    for i in 0..5000 {
+        let (code, text) = match i % 100 {
+            7 => (1170, "sold-out"),
+            9 | 10 => (89, "expired"),
+            _ => (0, "fine"),
+        };
+        let state = ["OPEN", "PAID"][i % 7 % 2];
+        let _ = writeln!(
+            log,
+            r#"{} INFO [pool-{}] api - call order.pay returned {{"rc":{code},"note":"{text}","data":{{"state":"{state}","id":{}}}}} in {}ms"#,
+            stamp(i / 10),
+            i % 5,
+            i * 7919,
+            i % 90
+        );
+    }
+    for format in [Format::Markdown, Format::Text, Format::Json] {
+        let out = render(&analyze(log.as_bytes()), 1000, format);
+        assert!(out.contains("rc 0 x4850, 89 x100, 1170 x50"), "{out}");
+        assert!(out.contains("data.state OPEN x") && !out.contains("data.id"), "{out}");
+    }
+    // A diff sees a code that the baseline did not have.
+    let calm: String = log.lines().filter(|l| !l.contains("1170")).map(|l| format!("{l}\n")).collect();
+    let out = render(&diff(&calm.repeat(2), &log.replace(":89,", ":1170,")), 1000, Format::Text);
+    assert!(out.contains("1170"), "{out}");
+}

@@ -79,6 +79,21 @@ fn wrap(line: &str) -> Vec<(&'static str, String)> {
             serde_json::to_string(&format!("Traceback (most recent call last):\n  {}\nE: {line}", &pad[..300])).unwrap()
         })),
         ("name of a long json field", format!("{{\"level\":\"error\",\"msg\":\"x\",{json}:[\"{pad}\"]}}\n")),
+        ("json in the message", {
+            let row = |i: usize| format!("ERROR call {i} returned {{\"code\":{},\"d\":{{\"m\":{json}}}}}\n", i % 3);
+            (0..60).map(row).collect()
+        }),
+        ("json in the message, one of many", {
+            let row = |i: usize| match i {
+                50.. => format!("ERROR call {i} returned {{\"code\":1,\"d\":{{\"m\":{json}}}}}\n"),
+                _ => format!("ERROR call {i} returned {{\"code\":0,\"d\":{{\"m\":\"fine\"}}}}\n"),
+            };
+            (0..60).map(row).collect()
+        }),
+        ("key of json in the message", {
+            let key = serde_json::to_string(&format!("{line} seen")).unwrap();
+            (0..60).map(|i| format!("ERROR call returned {{\"code\":{i},{key}:{}}}\n", i % 3)).collect()
+        }),
         ("unknown json", format!("{{\"foo\":{json}}}\n")),
         ("docker", format!("{{\"log\":{json},\"stream\":\"stderr\"}}\n")),
         ("wildcard value", {

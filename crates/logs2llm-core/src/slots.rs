@@ -7,7 +7,7 @@
 use crate::mask::hash_bytes;
 
 /// Slots per template.
-pub const MAX_SLOTS: usize = 16;
+pub const MAX_SLOTS: usize = 24;
 /// Distinct values remembered per slot.
 const MAX_VALUES: usize = 8;
 /// After this many unseen values without a clear leader, a slot is an identifier.
@@ -164,6 +164,8 @@ pub struct Slot {
     pub place: bool,
     /// The name is the word in front, so it only holds while that word stays the same.
     pub borrowed: bool,
+    /// From JSON inside the message.
+    pub embedded: bool,
     /// Position among the numbers that are averaged for each value.
     pub column: Option<u8>,
     pub seen: u64,
@@ -193,6 +195,7 @@ impl Slot {
             unit,
             place,
             borrowed: false,
+            embedded: false,
             column: None,
             seen: 0,
             numbers: None,

@@ -505,8 +505,50 @@ impl Analyzer {
             row.observe(slots, at, &o, || field_text(config, k, raw).filter(|_| !e.inline || clean()));
             hint = at + 1;
         }
+        // A JSON line without a message is shown whole, and its fields are known.
+        let whole = e.json.is_some() && head.starts_with(b"{");
+        let inside = if whole { None } else { json::embedded(head, |_, _| {}) };
+        if let Some(inside) = &inside {
+            // What is shown must still be there when the message is redacted as a whole.
+            let safe = OnceCell::new();
+            json::embedded(head, |path, raw| {
+                let last = path.rsplit(|b| *b == b'.').next().unwrap_or(path);
+                let secret = path.split(|b| *b == b'.').any(redact::is_secret_key);
+                if raw == b"null" || text::tracks_one_event(last) || config.redact && secret {
+                    return;
+                }
+                let value = json::unquote(raw);
+                let key = hash_bytes(path).rotate_left(9) | 1 << 63;
+                let number = slots::measure(value);
+                let unit = number.map_or("", |n| n.1);
+                let Some(at) = slot(slots, key, hint, || {
+                    (display(&String::from_utf8_lossy(&redact_with(config, path))), unit.to_string(), false)
+                }) else {
+                    return;
+                };
+                slots[at].embedded = true;
+                let number = number.and_then(|(v, unit)| Some(v * slots::convert(unit, &slots[at].unit)?));
+                let o = Observation { raw: value, number, line: e.line, ts: e.ts };
+                row.observe(slots, at, &o, || {
+                    let known = safe.get_or_init(|| {
+                        let mut known = Vec::new();
+                        if !checked && config.redact {
+                            if let Cow::Owned(clean) = redact_message(config, head) {
+                                json::embedded(&clean, |k, v| known.push((k.to_vec(), v.to_vec())));
+                                return Some(known);
+                            }
+                        }
+                        None
+                    });
+                    let safe = known.as_ref().is_none_or(|all| all.iter().any(|(k, v)| k == path && v == raw));
+                    field_text(config, last, raw).filter(|_| safe)
+                });
+                hint = at + 1;
+            });
+            debug_assert!(inside.end <= head.len());
+        }
         if s.no_values {
-            return;
+            return row.finish(slots);
         }
         let masked = &self.masked;
         let as_field = |token: &[u8]| {
@@ -517,7 +559,7 @@ impl Analyzer {
         for (token, first) in &self.drain.templates[id].wild {
             let key = (*token as u64) << 8 | WORD;
             let raw = masked.token(*token as usize);
-            if as_field(raw) {
+            if as_field(raw) || inside.is_some() && memchr::memmem::find(raw, b"\":").is_some() {
                 continue;
             }
             let known = slots::position(slots, key, hint).is_some();
@@ -549,7 +591,7 @@ impl Analyzer {
             if v.nth as u64 >= WORD || token.starts_with(b"[") && token.ends_with(b"]") || as_field(token) {
                 continue;
             }
-            if (v.start as usize) < end {
+            if (v.start as usize) < end || inside.as_ref().is_some_and(|r| r.contains(&(v.start as usize))) {
                 continue;
             }
             // The number in "worker-12" is part of a name, not a quantity.
@@ -587,15 +629,7 @@ impl Analyzer {
     /// is searched first, as if it began the line, and never instead of the whole:
     /// a logger can be called `Token`, and a list can begin behind its name.
     fn redact_message<'a>(&self, s: &'a [u8]) -> Cow<'a, [u8]> {
-        let start = text::message_start(s);
-        match self.redact(&s[start..]) {
-            Cow::Owned(clean) if start > 0 => {
-                let whole = [&s[..start], &clean].concat();
-                Cow::Owned(self.redact(&whole).into_owned())
-            }
-            Cow::Borrowed(_) if start > 0 => self.redact(s),
-            clean => clean,
-        }
+        redact_message(&self.config, s)
     }
 
     /// Redacts, then shortens, then makes the text safe to display.
@@ -960,6 +994,18 @@ fn redact_with<'a>(config: &Config, s: &'a [u8]) -> Cow<'a, [u8]> {
         redact::redact_line(s)
     } else {
         Cow::Borrowed(s)
+    }
+}
+
+fn redact_message<'a>(config: &Config, s: &'a [u8]) -> Cow<'a, [u8]> {
+    let start = text::message_start(s);
+    match redact_with(config, &s[start..]) {
+        Cow::Owned(clean) if start > 0 => {
+            let whole = [&s[..start], &clean].concat();
+            Cow::Owned(redact_with(config, &whole).into_owned())
+        }
+        Cow::Borrowed(_) if start > 0 => redact_with(config, s),
+        clean => clean,
     }
 }
 
@@ -1329,16 +1375,18 @@ fn field_reports(slots: &[Slot], globals: &[Slot], varies: impl Fn(usize) -> boo
             let overall = global.share_of(top);
             (s.seen >= 5 && share >= 0.6 && share >= 1.5 * overall).then_some((share, overall))
         });
-        let few = s.complete() && (distinct <= 5 || s.numbers.is_none());
+        // `code 0 x76000, 1 x1170`: in a reply, a number with few values is a name.
+        let coded = s.embedded && s.complete() && values.first().is_some_and(|v| v.count > 1);
+        let few = s.complete() && (coded || distinct <= 5 || s.numbers.is_none());
         // Numbers that never repeat say more as a range.
         let few = few && (s.numbers.is_none() || values[0].count > 1);
-        let numbers = s.numbers.as_ref().filter(|n| !identifier && n.max > n.min);
+        let numbers = s.numbers.as_ref().filter(|n| !identifier && !coded && n.max > n.min);
         // "1..40" without a name or unit means nothing to a reader.
         let numbers = numbers.filter(|_| !(s.name.is_empty() && s.unit.is_empty()));
         let trend = numbers.and_then(|n| n.trend());
         // Short numbers are not counted beyond the list, so nothing is known about the others.
         let counted = values.first().is_some_and(|v| s.numbers.is_none() || v.text.len() >= 6);
-        let recurring = if counted && s.share_of(values[0]) < 0.3 { s.recurring(&values) } else { 0 };
+        let recurring = if counted && !s.embedded && s.share_of(values[0]) < 0.3 { s.recurring(&values) } else { 0 };
         let driver = numbers.and_then(|n| driver(s, n, slots, varies));
         let unnamed = s.name.is_empty() && s.unit.is_empty() && s.numbers.is_some();
         let interest = match () {

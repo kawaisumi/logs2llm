@@ -2,7 +2,7 @@
 //! line, skips values nobody asked for, and still yields the fields it saw
 //! when the object is cut off.
 
-use memchr::memchr2;
+use memchr::{memchr2, memmem};
 use std::borrow::Cow;
 
 /// Calls `f(key, raw_value)` for each member. Returns whether the object was complete.
@@ -39,6 +39,45 @@ pub fn scan_object<'a>(s: &'a [u8], mut f: impl FnMut(&'a [u8], &'a [u8])) -> bo
             _ => return false,
         }
     }
+}
+
+/// The scalar members of the objects that `s` contains in its text, such as
+/// `call returned {"code":1,"data":{"status":"OPEN"}}`: calls `f(path, raw_value)`
+/// with `code` and `data.status`. Returns where the first object begins and the
+/// last one ends. Looks at two objects, three levels and 32 members.
+pub fn embedded(s: &[u8], mut f: impl FnMut(&[u8], &[u8])) -> Option<std::ops::Range<usize>> {
+    let mut found: Option<std::ops::Range<usize>> = None;
+    let (mut at, mut left) = (0, 32);
+    for _ in 0..2 {
+        let Some(start) = memmem::find(&s[at..], b"{\"").map(|p| at + p) else { break };
+        // Without its end there is nothing to say where the text goes on.
+        let Some(end) = value_end(s, start) else { break };
+        members(&s[start..end], &mut Vec::new(), &mut left, &mut f);
+        found = Some(found.map_or(start, |r| r.start)..end);
+        at = end;
+    }
+    found
+}
+
+fn members(s: &[u8], path: &mut Vec<u8>, left: &mut usize, f: &mut impl FnMut(&[u8], &[u8])) {
+    let depth = path.iter().filter(|b| **b == b'.').count();
+    scan_object(s, |k, v| {
+        if *left == 0 || k.len() > 48 || k.contains(&b'.') {
+            return;
+        }
+        *left -= 1;
+        let n = path.len();
+        path.extend_from_slice(k);
+        match v[0] {
+            b'{' if depth < 2 => {
+                path.push(b'.');
+                members(v, path, left, f);
+            }
+            b'{' | b'[' => {}
+            _ => f(path, v),
+        }
+        path.truncate(n);
+    });
 }
 
 #[inline]
@@ -162,6 +201,20 @@ mod tests {
             v.push((String::from_utf8_lossy(k).into(), String::from_utf8_lossy(x).into()))
         });
         (v, ok)
+    }
+
+    #[test]
+    fn finds_objects_in_text() {
+        let get = |s: &str| {
+            let mut out = Vec::new();
+            let text = |b: &[u8]| String::from_utf8(b.to_vec()).unwrap();
+            let range = embedded(s.as_bytes(), |k, v| out.push(format!("{}={}", text(k), text(v))));
+            (range, out.join(" "))
+        };
+        let s = r#"a {"code":1,"d":{"s":"x","e":{"f":2,"g":{"h":3}}},"l":[1]} b {"ok":true} c {"no":1}"#;
+        assert_eq!(get(s), (Some(2..s.len() - 11), r#"code=1 d.s="x" d.e.f=2 ok=true"#.into()));
+        assert_eq!(get(r#"cut {"a":1,"b":{"#), (None, String::new()));
+        assert_eq!(get("none {a:1}"), (None, String::new()));
     }
 
     #[test]
