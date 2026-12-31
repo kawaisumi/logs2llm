@@ -742,7 +742,8 @@ fn infer(msg: &[u8]) -> Level {
             || s[..i].ends_with(b"without ")
             // "Failures: 0", "failed=0"
             || matches!(s.get(i + n), Some(b':' | b'='))
-                && matches!(s[i + n + 1..].trim_ascii_start(), [b'0'] | [b'0', b',' | b' ' | b';' | b')', ..]);
+                && matches!(s[i + n + 1..].trim_ascii_start(), [b'0'] | [b'0', b',' | b' ' | b';' | b')', ..])
+            || !(n > 5 && exception_name(word)) && !word.iter().all(u8::is_ascii_uppercase) && empty_value(&s[i + n..]);
         if n >= 4 && !joined && !negated {
             let level = if word.iter().all(u8::is_ascii_uppercase) {
                 Level::from_word(word).filter(|&l| l >= Level::Warn)
@@ -778,6 +779,54 @@ fn infer(msg: &[u8]) -> Level {
         i += n.max(1);
     }
     found
+}
+
+/// Whether `error` is followed by a value that says there was none: `: nil`, `=false`, `": null}`.
+/// `error: nil pointer dereference` and `error: none of the hosts replied` are errors.
+fn empty_value(after: &[u8]) -> bool {
+    let after = after.strip_prefix(b"\\").unwrap_or(after);
+    let after = after.strip_prefix(b"\"").unwrap_or(after);
+    let (assigned, value) = match after {
+        [b'=', rest @ ..] => (true, rest),
+        [b':', rest @ ..] => (false, rest),
+        // "done, error nil" at the end
+        [b' ', rest @ ..] => {
+            return [&b"nil"[..], b"(nil)", b"<nil>", b"null", b"(null)"].iter().any(|v| rest.trim_ascii() == *v)
+        }
+        _ => return false,
+    };
+    let value = value.trim_ascii_start();
+    let open = value.iter().take(1).filter(|b| matches!(b, b'(' | b'<' | b'"')).count();
+    let n = word_len(&value[open..]);
+    const EMPTY: [&[u8]; 6] = [b"nil", b"null", b"none", b"undefined", b"false", b"nullptr"];
+    if !EMPTY.iter().any(|v| v.eq_ignore_ascii_case(&value[open..open + n])) {
+        return false;
+    }
+    let mut end = open + n;
+    if open == 1 {
+        let close = match value[0] {
+            b'(' => b')',
+            b'<' => b'>',
+            _ => b'"',
+        };
+        if value.get(end) != Some(&close) {
+            return false;
+        }
+        end += 1;
+    }
+    match &value[end..] {
+        [] | [b',' | b';' | b')' | b'}' | b']' | b'|' | b'"' | b'\n', ..] => true,
+        [b'.', rest @ ..] => rest.is_empty() || rest[0] == b' ',
+        [b' ' | b'\t', rest @ ..] => {
+            let rest = rest.trim_ascii_start();
+            let key = rest.iter().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count();
+            assigned
+                || rest.is_empty()
+                || key > 0 && rest.get(key) == Some(&b'=')
+                || matches!(rest[0], b'|' | b'(' | b'}')
+        }
+        _ => false,
+    }
 }
 
 fn exception_name(w: &[u8]) -> bool {
@@ -845,6 +894,24 @@ mod tests {
             ("panic: nil map", Fatal),
             ("server listening", Unknown),
             ("error_count=0", Unknown),
+            // A field that says there was no error.
+            ("upload finished, error: nil", Unknown),
+            ("upload finished, error: (null)", Unknown),
+            ("upload finished: Error: <none>, 12 files", Unknown),
+            ("done error=nil took=3ms", Unknown),
+            ("done failed=false retries left", Unknown),
+            ("reply {\"error\": null, \"ok\": true}", Unknown),
+            ("reply {\\\"error\\\":null}", Unknown),
+            ("task ended with error nil", Unknown),
+            ("done, error: none id=7", Unknown),
+            ("error: nil pointer dereference", Error),
+            ("error: none of the hosts replied", Error),
+            ("error: null value in column \"id\"", Error),
+            ("error: false alarm handling crashed", Error),
+            ("error: undefined is not a function", Error),
+            ("error: nilfs mount", Error),
+            ("ValueError: None", Error),
+            ("upload error: nil, then failed: disk full", Error),
             ("Uncaught TypeError: x", Error),
             ("tests failed", Error),
             ("kernel: Out of memory: Killed process 1", Fatal),
