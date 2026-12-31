@@ -880,3 +880,23 @@ fn diff_does_not_guess_about_traffic_without_times() {
     assert!(out.contains("2000 baseline events, 100 incident events"), "{out}");
     assert!(!out.contains("Traffic") && out.contains("cannot tell"), "{out}");
 }
+
+/// A time without its date is useless in a log of several days.
+#[test]
+fn the_timeline_names_the_day() {
+    let log = |minutes: u64| -> String {
+        let mut s = String::new();
+        for i in 0..2000 {
+            let t = i * minutes * 60 / 2000 + 9 * 3600 + 420;
+            let _ = write!(s, "2026-05-{:02} {:02}:{:02}:{:02} ", 1 + t / 86400, t / 3600 % 24, t / 60 % 60, t % 60);
+            let _ = writeln!(s, "{}", if i % 40 == 0 { "ERROR disk full" } else { "INFO request served" });
+        }
+        s
+    };
+    let long = render(&analyze(log(4 * 24 * 60).as_bytes()), 4000, Format::Text);
+    let line = long.lines().find(|l| l.starts_with("Errors per")).unwrap_or_else(|| panic!("{long}"));
+    assert!(line.contains(": 05-01 09:07=") && line.contains(", 05-04 "), "{line}");
+    let short = render(&analyze(log(180).as_bytes()), 4000, Format::Text);
+    let line = short.lines().find(|l| l.starts_with("Errors per")).unwrap_or_else(|| panic!("{short}"));
+    assert!(line.contains(": 09:07:00=") && !line.contains("05-01"), "{line}");
+}

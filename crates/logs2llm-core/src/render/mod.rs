@@ -339,6 +339,11 @@ impl Renderer<'_> {
     }
 
     /// Error counts over at most 12 periods, when they vary.
+    /// A step of the timeline can begin before the log does.
+    fn within(&self, t: i64) -> i64 {
+        self.report.time_range.map_or(t, |range| t.max(range.0))
+    }
+
     fn timeline(&self, s: &mut String) {
         let r = self.report;
         let step = r.timeline.len().div_ceil(12).max(1);
@@ -346,9 +351,13 @@ impl Renderer<'_> {
         if rows.len() < 3 || rows.iter().map(|x| x.1 as u64).sum::<u64>() < 10 {
             return;
         }
-        let _ = write!(s, "Errors per {}:", duration(r.bucket_ms * step as i64));
-        for (t, n) in rows {
-            let _ = write!(s, " {}={n}", time::format(t, false));
+        let step = r.bucket_ms * step as i64;
+        let _ = write!(s, "Errors per {}:", duration(step));
+        let days = rows.first().zip(r.time_range).is_some_and(|(a, b)| !same_day(self.within(a.0), b.1));
+        for (i, (t, n)) in rows.into_iter().enumerate() {
+            let t = self.within(t);
+            let label = if days { time::format_day(t, step < 600_000) } else { time::format(t, false) };
+            let _ = write!(s, "{} {label}={n}", if days && i > 0 { "," } else { "" });
         }
         s.push('\n');
     }
@@ -422,7 +431,10 @@ impl Renderer<'_> {
             let _ = write!(s, " | {}", before_errors(gap));
         }
         if let Some((at, n)) = t.peak {
-            let _ = write!(s, " | peak {n} in {} from {}", duration(self.report.bucket_ms), time::format(at, false));
+            let _ = write!(s, " | peak {n} in {} from {}", duration(self.report.bucket_ms), {
+                let days = self.report.time_range.is_some_and(|(a, b)| !same_day(a, b));
+                time::format(self.within(at), days)
+            });
         }
         s.push('\n');
         let full = detail == Detail::Full;
@@ -502,7 +514,7 @@ impl Renderer<'_> {
                 m.insert("last_seen".into(), json!(time::format(b, true)));
             }
             if let Some((at, n)) = t.peak {
-                m.insert("peak".into(), json!({"start": time::format(at, true), "count": n}));
+                m.insert("peak".into(), json!({"start": time::format(self.within(at), true), "count": n}));
             }
             let v: Vec<_> = t.values.iter().take(6).map(|f| values(f, 80)).collect();
             if !v.is_empty() {
@@ -565,7 +577,7 @@ impl Renderer<'_> {
             let rows: Vec<Value> = r
                 .timeline
                 .chunks(step)
-                .map(|c| json!([time::format(c[0].0, true), c.iter().map(|x| x.2 as u64).sum::<u64>()]))
+                .map(|c| json!([time::format(self.within(c[0].0), true), c.iter().map(|x| x.2 as u64).sum::<u64>()]))
                 .collect();
             m.insert("errors_over_time".into(), json!(rows));
         }
@@ -827,6 +839,7 @@ fn duration(ms: i64) -> String {
     match s {
         0..=119 => format!("{s}s"),
         120..=7199 => format!("{}m{}", s / 60, if s % 60 > 0 { format!("{}s", s % 60) } else { String::new() }),
-        _ => format!("{:.1}h", s as f64 / 3600.0),
+        7200..=172_799 => format!("{:.1}h", s as f64 / 3600.0),
+        _ => format!("{:.1} days", s as f64 / 86400.0),
     }
 }

@@ -66,7 +66,7 @@ fn clock(s: &[u8], at: usize) -> Option<(i64, i64, usize)> {
     Some((h * 3600 + m * 60 + sec, ms, end))
 }
 
-/// `Z`, `+09:00`, `+0900` or ` +0000`. Returns (offset in seconds, end index).
+/// `Z`, `+09:00`, `+0900`, ` +0000` or `+09`. Returns (offset in seconds, end index).
 fn zone(s: &[u8], at: usize) -> (i64, usize) {
     if s.get(at) == Some(&b'Z') {
         return (0, at + 1);
@@ -82,7 +82,9 @@ fn zone(s: &[u8], at: usize) -> (i64, usize) {
     };
     let colon = usize::from(s.get(i + 3) == Some(&b':'));
     let Some(m) = num(s, i + 3 + colon, 2) else {
-        return (0, at);
+        // "03:04:05 -12 degrees" is no offset.
+        let alone = i == at && matches!(s.get(i + 3), None | Some(b' ' | b'\t' | b']' | b',' | b'|' | b'"' | b')'));
+        return if h <= 14 && alone { (sign * h * 3600, i + 3) } else { (0, at) };
     };
     let end = i + 5 + colon;
     if h > 14 || s.get(end).is_some_and(u8::is_ascii_digit) {
@@ -173,6 +175,7 @@ pub fn zoned(s: &[u8], n: usize) -> bool {
             && stamp[..n - len].contains(&b':')
     };
     matches!(stamp.last(), Some(b'Z' | b'z'))
+        || offset(3)
         || offset(5)
         || offset(6)
         || [&b" UTC"[..], b" GMT"].iter().any(|z| s[n..].starts_with(z))
@@ -189,6 +192,13 @@ pub fn from_epoch(raw: &[u8]) -> Option<i64> {
         _ => return None,
     };
     Some(ms as i64)
+}
+
+/// `02-01 03:04`, the short form for the steps of a timeline.
+pub fn format_day(ms: i64, seconds: bool) -> String {
+    let full = format(ms, true);
+    let from = full.len() - "02-01 03:04:05".len();
+    full[from..full.len() - if seconds { 0 } else { 3 }].to_string()
 }
 
 /// `2026-01-02 03:04:05`, without the year when the log had none.
@@ -223,6 +233,9 @@ mod tests {
             ("2026-03-04T05:06:07.123+09:00 x", true),
             ("04/Mar/2026:05:06:07 +0000] x", true),
             ("2026-03-04 05:06:07.031 UTC [1]", true),
+            ("2026-03-04 05:06:07.123+09 host a[1]: x", true),
+            ("2026-03-04 05:06:07 +09 x", false),
+            ("2026-03-04 05:06:07-40 x", false),
             ("2026-03-04 05:06:07,123 x", false),
             ("Mar  4 05:06:07 host", false),
         ] {
@@ -240,6 +253,9 @@ mod tests {
             "2026/03/04 05:06:07",
             "2026-03-04T14:06:07.123456789+09:00",
             "04/Mar/2026:05:06:07 +0000",
+            "2026-03-04 14:06:07+09",
+            "2026-03-04 14:06:07.250+09",
+            "2026-03-03 21:06:07-08",
         ] {
             let (t, n) = p(s).unwrap_or_else(|| panic!("{s}"));
             assert_eq!((t.as_str(), n), (want, s.len()), "{s}");
