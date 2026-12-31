@@ -35,7 +35,10 @@ Name the test in the rule. Each rule below came from a real bug.
    `token_table` example. Test: `acceptance.rs::output_never_exceeds_the_budget`, against real tokenizers.
 5. **Errors never compete with noise for template slots.** Test: `needles_survive_a_full_template_table`.
 6. **Rare is not the only interesting thing.** A failure that dominates the log must not be buried under
-   one-off errors. Test: `ranker::tests::a_dominant_failure_is_not_buried`.
+   one-off errors. What makes up 5% of the log gets a line, taken from details and never from an error. Do not rank INFO
+   and DEBUG messages by words such as "failed": they name normal things, too.
+   Tests: `ranker::tests::a_dominant_failure_is_not_buried`, `acceptance.rs::bulk_messages_are_listed`,
+   `budget::tests::bulk_never_replaces_what_matters`.
 7. **No regex, no work per line that grows with the log, and no scan to the end of a run from every position in it.**
    Remember the end (`redact::Runs`) or look at a fixed window. Test it with many long lines, not one: long lines are cut.
    Tests: `hostile.rs::worst_cases_stay_fast`, `scripts/bench.py`.
@@ -79,6 +82,8 @@ Name the test in the rule. Each rule below came from a real bug.
     report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
     `android_entries_of_one_millisecond_keep_their_level`, `access_logs_keep_their_extra_fields`,
     `diff_sees_what_is_missing`, `diff_does_not_guess_about_traffic_without_times`.
+    What finds no room is counted or named, events, fields and kinds of errors: `reports_say_how_much_they_cover`,
+    `long_json_fields_do_not_vanish`.
     The same holds for "traffic fell": one line with a wrong clock must not decide it (`diff::Length`). Test:
     `acceptance.rs::a_line_with_a_wrong_clock_does_not_change_the_traffic`.
 21. **Search before you split.** A secret and its name can end up in two fields, lines or values. Test each new way to take a line

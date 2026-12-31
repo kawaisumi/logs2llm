@@ -97,18 +97,27 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
 - **What happened before.** Rare events right before errors began, and one-off changes such as a deployment or a new
   configuration, are ranked next to the errors, whatever their level.
 - **Background noise last.** Errors that occur at a steady pace all along rank below the ones that began later.
+- **The bulk.** Messages that make up at least 5% of the log get a line each, whatever their level.
+- **What is left out.** `This report covers 38% of the events.` stands in the heading when it is less than half. The last line
+  counts the omitted templates and the kinds of errors among them, and from 2000 tokens on it names the largest.
+- **Pauses** of at least five minutes that nothing else in the log comes close to: `Nothing was logged for 15m2s from ...`.
 - **Where.** `all from pod cart-x2x7k (26% of all events)` appears when one pod, host or upstream stands out.
 - **Values.** A few distinct values are listed with counts. Numbers become a range, with a trend when they grew or fell:
   `took 20..2419ms rising from avg 29.3 to 1776`. When one value goes with much larger numbers, it is named:
   `avg 6485ms for tenant=t-733 path=/export and 42ms otherwise`. So is an ID that keeps coming back among thousands.
+  JSON inside a message counts, too: `... returned {"code":0,...}` becomes `code 0 x76000, 1 x1170, 89 x321`.
+- **Long JSON fields** of warnings and errors show their first line. Other fields too long to show are named.
 - **Changes, in a `diff`.** Besides new and surging templates:
   - `avg 40ms -> 899ms (23x) for GET /reco`, and values that the baseline never had, `size=5 (was 50)` or `region=br`.
   - What went missing: `Traffic fell: 2000 -> 100 events per hour`, templates that dropped to a third or less or are gone, such as
     `backup finished`, and values, `region=eu gone (was x1200 of 3600)`. This needs logs that cover about the same time.
   - Pauses that the baseline does not have: `Nothing was logged for 15m from 10:20:00`.
+  - An incident log that covers less than three quarters of the time of the baseline.
   - Pods and hosts count as new or missing only when others stayed, because a rollout replaces all of them.
   - Not compared: which values occur in a field with more than 8 different ones. Such fields are compared by their average.
 - **What it does not know.** When most lines state no level that logs2llm knows, the report says that errors may be among them.
+  It trusts the levels that a log states. **A failure that is logged as INFO, and only a few times, looks like any other rare
+  message** and can be left out of a short report. Raise `--max-tokens` when that matters.
 - **Build and test output** is not cut into templates. The lines around each failure stay together and in order.
 
 ## What it understands

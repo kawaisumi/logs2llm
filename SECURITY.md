@@ -29,6 +29,8 @@ but there is always one more way to write a secret. Treat a report like the log 
 - These layouts in particular: fields of an HTTP multipart form, names and values nested below a key such as `passwords:`,
   YAML tags (`!vault |`, `!!str`), lines that all start with `+`, `-` or `#` as in a diff or a commented file, JSON over several
   lines without indentation, an XML tag broken over lines, and the `data` of a Kubernetes `Secret`.
+- The short last line of base64 that is wrapped over several log lines, up to 12 characters of ciphertext or so. Inside one message
+  or field it is hidden.
 - A structure below the name of a secret (`password: Foo {`) that never closes, or that has more than 64 lines or 4,096 bytes: only
   its beginning is masked. The same goes for what follows a stack frame, or an indented line with a time or a level such as
   `ERROR`, inside it. If it does close, everything in it is masked, an error message included.
