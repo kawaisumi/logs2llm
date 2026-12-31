@@ -88,6 +88,8 @@ fn worst_cases_stay_fast() {
     let cases: Vec<(&str, Vec<u8>)> = vec![
         ("one giant line", vec![b'a'; 20_000_000]),
         ("giant json", [br#"{"level":"error","dump":""#.to_vec(), vec![b'x'; 9_000_000], br#"","msg":"hi"}"#.to_vec()].concat()),
+        ("empty errors", mb(&("error=nil ".repeat(24) + "\n"))),
+        ("errors that may be empty", mb(&("done error: nil, ".repeat(14) + "\n"))),
         ("quotes", mb("password=\"")),
         ("escapes", mb("\\\"token\\\":\\\"")),
         ("brackets", mb("{\"a\":[")),

@@ -3,6 +3,7 @@
 use super::time;
 use crate::Level;
 use memchr::memmem;
+use std::cell::OnceCell;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Header<'a> {
@@ -723,6 +724,9 @@ fn access_log(line: &[u8]) -> Option<(&[u8], &[u8], &[u8], &[u8])> {
 fn infer(msg: &[u8]) -> Level {
     let s = &msg[..msg.len().min(240)];
     let mut found = Level::Unknown;
+    // Read the line once for a cause, however often it says "error=nil".
+    let wrong = [OnceCell::new(), OnceCell::new()];
+    let wrong = |json: bool| *wrong[json as usize].get_or_init(|| gone_wrong(s, json));
     if memmem::find(s, b"ut of memory").is_some() || memmem::find(s, b"oom-kill").is_some() {
         found = Level::Fatal;
     }
@@ -743,7 +747,7 @@ fn infer(msg: &[u8]) -> Level {
             // "Failures: 0", "failed=0"
             || matches!(s.get(i + n), Some(b':' | b'='))
                 && matches!(s[i + n + 1..].trim_ascii_start(), [b'0'] | [b'0', b',' | b' ' | b';' | b')', ..])
-            || !(n > 5 && exception_name(word)) && !word.iter().all(u8::is_ascii_uppercase) && empty_value(&s[..i], word, &s[i + n..]);
+            || !(n > 5 && exception_name(word)) && !word.iter().all(u8::is_ascii_uppercase) && empty_value(&s[..i], word, &s[i + n..], wrong);
         if n >= 4 && !joined && !negated {
             let level = if word.iter().all(u8::is_ascii_uppercase) {
                 Level::from_word(word).filter(|&l| l >= Level::Warn)
@@ -785,7 +789,7 @@ fn infer(msg: &[u8]) -> Level {
 /// `failed=false`, `"error":null}`. `before` is the text in front of the word. Java prints
 /// `Payment failed: null` for a failure without a message, so only a field named `error` can be null,
 /// and only when nothing else in the line says what went wrong.
-fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
+fn empty_value(before: &[u8], word: &[u8], after: &[u8], wrong: impl Fn(bool) -> bool) -> bool {
     let named = word.eq_ignore_ascii_case(b"error") || word.eq_ignore_ascii_case(b"errors");
     let bare = after.strip_prefix(b"\\").unwrap_or(after);
     let quoted = bare.first() == Some(&b'"');
@@ -796,14 +800,14 @@ fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
     let apart = matches!(front, [_, .., b',' | b';' | b'(' | b'|' | b'{']);
     let last = &front[front.iter().rposition(|b| !b.is_ascii_alphanumeric()).map_or(0, |p| p + 1)..];
     let linked = last.is_empty() || [&b"with"[..], b"and"].iter().any(|w| last.eq_ignore_ascii_case(w));
-    let field = quoted || apart || linked && went_well(front);
+    let field = || quoted || apart || linked && went_well(&front[front.len().saturating_sub(60)..]);
     let (assigned, value) = match bare {
         [b'=', rest @ ..] => (true, rest),
         [b':', rest @ ..] => (false, rest),
         // "done, error nil" at the end
         [b' ', rest @ ..] => {
             let nil = [&b"nil"[..], b"(nil)", b"<nil>", b"null", b"(null)"].iter().any(|v| rest.trim_ascii() == *v);
-            return named && field && nil && !gone_wrong(before, quoted);
+            return named && nil && field() && !wrong(quoted);
         }
         _ => return false,
     };
@@ -813,8 +817,8 @@ fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
     let text = &value[open..open + n];
     let no = text.eq_ignore_ascii_case(b"false");
     const EMPTY: [&[u8]; 5] = [b"nil", b"null", b"none", b"undefined", b"nullptr"];
-    let nil = named && (assigned || field) && EMPTY.iter().any(|v| v.eq_ignore_ascii_case(text));
-    if !no && !nil || nil && (gone_wrong(before, quoted) || gone_wrong(bare, quoted)) {
+    let nil = named && EMPTY.iter().any(|v| v.eq_ignore_ascii_case(text)) && (assigned || field());
+    if !no && !nil || nil && wrong(quoted) {
         return false;
     }
     let mut end = open + n;
