@@ -156,6 +156,11 @@ fn worst_cases_stay_fast() {
         "\\u0022token",
         "\"AUTH\" ",
         "$token@",
+        "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5kL7nP9rS1uV3xY5zA7cD9fG1iK3m\\n",
+        "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9Pw== ",
+        "+/",
+        "{\"a\":",
+        "{\"a\":1,\"b\":{\"c\":2}} ",
     ] {
         let line = |i: u8| format!("ERROR w{} {}\n", (b'g' + i) as char, part.repeat(16_000 / part.len()));
         cases.push(("many long lines", (0..18).flat_map(|i| line(i).into_bytes()).collect()));

@@ -10,6 +10,12 @@ fn cases() -> Vec<(&'static str, &'static str, String)> {
     let r = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3z";
     vec![
         ("password", "login failed password=@@", "hunter2-Zq".into()),
+        ("base64 that begins with a sign", "encrypted \"+@@\" body", format!("{r}{r}7Q==")),
+        (
+            "last line of wrapped base64",
+            r#"body "pLIix6MEOLeMa61EqJomTEI1JEzO3joOj37HyVaQXekW9LctXb03rEMU64yTY6Bz\n@@" sent"#,
+            "zR4/tBq9Lw2X".into(),
+        ),
         ("name and value in a list", "\"password\", \"@@\"", "hunter2-Zq".into()),
         ("quoted password", r#"config {"db": {"password": "@@"}}"#, "orchid velvet tango".into()),
         ("escaped json", r#"body {\"client_secret\":\"@@\"}"#, "qwertzuiop".into()),

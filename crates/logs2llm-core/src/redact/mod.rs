@@ -867,6 +867,12 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     let first = signs == 16 || signs == i || !wordy(s[i - signs - 1]);
     if first || s[i - 1] == b'-' && (i == 1 || !wordy(s[i - 2]) || s[i - 2] == b'-') {
         if let Some((start, end)) = keyed_value(s, i, runs) {
+            // "...8ePw== ok" is a value that happens to end like a name.
+            if start > i + 28 {
+                if let Some(blob) = random_blob(&s[..start], i).filter(|&e| e + 2 >= start) {
+                    return Some((i, blob, REDACTED));
+                }
+            }
             return Some((start, end, REDACTED));
         }
     }
@@ -875,7 +881,89 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
             return Some((i, end, b"<CARD>"));
         }
     }
-    random_blob(s, i).map(|end| (i, end, REDACTED))
+    random_blob(s, i).map(|end| (blob_start(s, i, copied), wrapped_end(s, i, end), REDACTED))
+}
+
+/// Base64 can begin with `+` or `/`, where no word starts. A slash after a space
+/// or a word is a path.
+fn blob_start(s: &[u8], i: usize, copied: usize) -> usize {
+    let signs = s[copied..i].iter().rev().take(16).take_while(|b| matches!(b, b'+' | b'/')).count();
+    let start = i - signs;
+    let value = start == copied || matches!(s[start - 1], b'"' | b'\'' | b'=' | b':' | b'\n' | b',' | b'[');
+    let plus = s[start..i].contains(&b'+') && !s[..start].last().is_some_and(u8::is_ascii_alphanumeric);
+    if value && start != 0 || plus {
+        start
+    } else {
+        i
+    }
+}
+
+/// The end of base64 that is wrapped at 64 or 76 characters, as MIME and PEM do.
+/// The last line is short and shows nothing of its own that gives it away.
+fn wrapped_end(s: &[u8], start: usize, mut end: usize) -> usize {
+    if end - start < 60 {
+        return end;
+    }
+    loop {
+        // A line break, also one that was escaped more than once.
+        let mut gap = 0;
+        for name in [b'r', b'n'] {
+            let slashes = s[end + gap..].iter().take(9).take_while(|b| **b == b'\\').count();
+            let raw = if name == b'r' { b'\r' } else { b'\n' };
+            match s.get(end + gap + slashes) {
+                Some(&b) if slashes == 0 && b == raw || slashes > 0 && b == name => gap += slashes + 1,
+                _ if name == b'n' => return end,
+                _ => {}
+            }
+        }
+        let line = &s[end + gap..];
+        let n = line.iter().take(81).take_while(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b)).count();
+        if n == 0 {
+            return end;
+        }
+        let ends = match line.get(n) {
+            // A sentence goes on after its first word, base64 ends its line.
+            Some(b' ') => {
+                let has = |f: fn(&u8) -> bool| line[..n].iter().any(f);
+                line[n - 1] == b'='
+                    || n >= 8
+                        && has(u8::is_ascii_uppercase)
+                        && has(u8::is_ascii_lowercase)
+                        && has(|b| !b.is_ascii_alphabetic())
+            }
+            next => matches!(next, None | Some(b'\n' | b'\r' | b'\\' | b'"' | b'\'' | b'<' | b',')),
+        };
+        if n > 80 || n % 4 != 0 || !ends || n < 60 && names_something(&line[..n]) {
+            return end;
+        }
+        end += gap + n;
+        if n < 60 {
+            return end;
+        }
+    }
+}
+
+/// `Done`, `FATAL`, `NullPointerException`, `Worker12`, `src/main` or `1200`, not the end of base64.
+fn names_something(s: &[u8]) -> bool {
+    if s.iter().all(u8::is_ascii_uppercase) {
+        return true;
+    }
+    // `OutOfMemoryError`: every capital starts a word, and chance rarely leaves words that long.
+    let (mut words, mut letters, mut length) = (0, 0, 2);
+    for (i, &b) in s.iter().enumerate() {
+        match b {
+            b'/' | b'0'..=b'9' => {}
+            _ if !b.is_ascii_alphabetic() => return false,
+            _ if i == 0 || !s[i - 1].is_ascii_alphabetic() || b.is_ascii_uppercase() => {
+                if length < 2 {
+                    return false;
+                }
+                (words, letters, length) = (words + 1, letters + 1, 1);
+            }
+            _ => (letters, length) = (letters + 1, length + 1),
+        }
+    }
+    length >= 2 && 2 * letters >= 7 * words
 }
 
 /// First bytes of `PREFIXES`.
@@ -2097,6 +2185,50 @@ mod tests {
         ] {
             assert_eq!(r(s), s);
         }
+    }
+
+    /// The first sign and the last line of a ciphertext are part of it.
+    #[test]
+    fn wrapped_base64_is_masked_whole() {
+        let line = |n: usize, seed: usize| -> String {
+            let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            (0..n).map(|i| set[(i * 37 + seed * 11 + i * i * 5) % 64] as char).collect()
+        };
+        for width in [64, 76] {
+            for tail in ["6MSGJXc=", "tzFd9DayOhLHWQ==", "cc1VTZX1/0LgD2zEwrIN+38o"] {
+                for br in ["\n", "\r\n", "\\n", "\\r\\n"] {
+                    let text = [line(width, 1), line(width, 2), tail.to_string()].join(br);
+                    assert_eq!(r(&format!("body {text}")), "body <REDACTED>", "{text}");
+                    assert_eq!(r(&format!("{{\"data\":\"{text}\"}}")), "{\"data\":\"<REDACTED>\"}");
+                    // What follows is not part of it.
+                    for next in [
+                        "Done",
+                        "FATAL",
+                        "NullPointerException",
+                        "OutOfMemoryError",
+                        "src/main",
+                        "1200",
+                        "Shutdown complete",
+                        "Err0 now",
+                        "Worker12 started",
+                        "at com.a.B(C.java:1)",
+                        "ERROR disk full",
+                        "{\"a\":1}",
+                        "failed",
+                    ] {
+                        let out = r(&format!("{}{br}{next}", line(width, 1)));
+                        assert!(out.starts_with("<REDACTED>") && out.ends_with(next), "{out}");
+                    }
+                }
+            }
+        }
+        for sign in ["+", "/", "+/"] {
+            assert_eq!(r(&format!("data=\"{sign}{}\"", line(40, 3))), "data=\"<REDACTED>\"");
+        }
+        // A path keeps its slash.
+        assert_eq!(r(&format!("GET /{}", line(40, 3))), "GET /<REDACTED>");
+        let name = format!("{}8ePw== ok", line(40, 3));
+        assert_eq!(r(&name), "<REDACTED> ok");
     }
 
     /// Forms close to a test result that may hold a password.
