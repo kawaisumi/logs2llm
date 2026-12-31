@@ -921,3 +921,64 @@ fn pauses_and_shorter_logs_are_reported() {
         assert!(!render(&diff(&steady, &log(0..0, day * 9 / 10)), 1000, format).contains("The incident log covers"));
     }
 }
+
+/// Two messages are 90% of the log, `errors` kinds of errors and 250 kinds of rare messages the rest.
+fn service_log(events: usize, errors: usize) -> String {
+    const WORDS: [&str; 16] = [
+        "cache", "index", "shard", "lease", "queue", "batch", "image", "price", "stock", "order", "route", "coupon",
+        "mirror", "ledger", "worker", "report",
+    ];
+    let word = |i: usize| WORDS[i % 16];
+    let mut log = String::new();
+    for i in 0..events {
+        let _ = write!(log, "2026-05-01 {:02}:{:02}:{:02} ", 10 + i / 36_000, i / 600 % 60, i / 10 % 60);
+        let _ = match i % 100 {
+            0..45 => writeln!(log, "INFO inventory sync answered in {}ms", i * 7 % 90),
+            45..90 => writeln!(log, "INFO heartbeat from node-{} accepted", i * 11 % 40),
+            90 if i / 100 % 5 == 0 => {
+                let k = i / 500 % errors.max(1);
+                let level = if errors > 0 { "ERROR" } else { "INFO" };
+                writeln!(
+                    log,
+                    "{level} {} {} cannot reach {} {}",
+                    word(k),
+                    word(k / 16 + 3),
+                    word(k * 5 + 1),
+                    word(k * 3)
+                )
+            }
+            _ => {
+                let k = (i / 100 * 9 + i % 100) % 250;
+                let kind: String = (0..5).map(|n| word(k * (n * 2 + 1) + k / 16 * (n + 1)).to_string() + " ").collect();
+                writeln!(log, "INFO {kind}{} moved in {i}us", ["now", "later", "early"][k % 3])
+            }
+        };
+    }
+    log
+}
+
+/// What most of the log consists of is in the report, but never instead of an error.
+#[test]
+fn bulk_messages_are_listed() {
+    for (events, errors) in [(100_000, 8), (20_000, 40), (20_000, 0)] {
+        let r = analyze(service_log(events, errors).as_bytes());
+        let kinds = r.templates.iter().filter(|t| t.level == Level::Error).count();
+        assert!(r.templates.len() > 200 && kinds == errors, "{} {kinds}", r.templates.len());
+        for format in [Format::Markdown, Format::Text, Format::Json] {
+            for max in [50, 200, 1000, 2000, 4000] {
+                let out = render(&r, max, format);
+                let n = real_tokens(&out);
+                assert!(n <= max, "{n} > {max}: {out}");
+                let bulk = out.contains("inventory sync answered") && out.contains("accepted");
+                // Eight kinds fit into a thousand tokens together with the bulk. Forty do not.
+                if max == 4000 || max >= 1000 && errors < 10 {
+                    assert!(bulk, "{max} {errors}: {out}");
+                }
+                if max == 4000 {
+                    let all: Vec<_> = r.templates.iter().filter(|t| t.level == Level::Error).collect();
+                    assert!(all.iter().all(|t| out.contains(&t.template)), "{out}");
+                }
+            }
+        }
+    }
+}

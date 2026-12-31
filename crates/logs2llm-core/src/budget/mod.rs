@@ -1,6 +1,8 @@
 //! Token estimation and the greedy planner that decides how much of each
 //! template fits into the budget.
 
+use std::collections::HashMap;
+
 /// Counts tokens. Implement this to plug in an exact tokenizer.
 pub trait TokenCounter {
     fn count(&self, text: &str) -> usize;
@@ -136,7 +138,7 @@ fn random_run(b: &[u8], i: usize) -> Option<usize> {
 }
 
 /// How much of a template the report shows, from least to most.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Detail {
     /// Template and count on one line.
     Line,
@@ -156,18 +158,52 @@ pub fn plan(
     important: usize,
     noise: usize,
     budget: usize,
+    cost: impl FnMut(usize, Detail) -> usize,
+) -> Vec<(usize, Detail)> {
+    plan_with_bulk(important, noise, budget, &[], |_| false, cost)
+}
+
+/// Like `plan`, and names each item in `bulk`, what most of the log consists
+/// of, as long as no item that `matters` disappears for it.
+pub fn plan_with_bulk(
+    important: usize,
+    noise: usize,
+    budget: usize,
+    bulk: &[usize],
+    matters: impl Fn(usize) -> bool,
     mut cost: impl FnMut(usize, Detail) -> usize,
+) -> Vec<(usize, Detail)> {
+    let mut known = HashMap::new();
+    let mut cost = |i: usize, d: Detail| *known.entry((i, d)).or_insert_with(|| cost(i, d));
+    let plain = choose(important, noise, budget, &[], &mut cost);
+    for n in (1..=bulk.len()).rev() {
+        let with = choose(important, noise, budget, &bulk[..n], &mut cost);
+        let lost = |x: &(usize, Detail)| matters(x.0) && with.binary_search_by_key(&x.0, |w| w.0).is_err();
+        if !plain.iter().any(lost) {
+            return with;
+        }
+    }
+    plain
+}
+
+fn choose(
+    important: usize,
+    noise: usize,
+    budget: usize,
+    bulk: &[usize],
+    cost: &mut impl FnMut(usize, Detail) -> usize,
 ) -> Vec<(usize, Detail)> {
     let mut chosen: Vec<Option<(Detail, usize)>> = vec![None; important + noise];
     let mut used = 0;
-    // 1. Name as many problems as fit into 40%, so that depth never hides breadth.
+    // 1. Name as many problems as fit into 40%, more of a small budget, so that depth never hides breadth.
+    let breadth = (budget * 3 / 5).min(700).max(budget * 2 / 5);
     for (i, slot) in chosen.iter_mut().enumerate().take(important) {
         let c = cost(i, Detail::Line);
-        let share = if i < 3 { budget * 7 / 10 } else { budget * 2 / 5 };
+        let share = if i < 3 { budget * 7 / 10 } else { breadth };
         if used + c <= share || i == 0 && c <= budget {
             *slot = Some((Detail::Line, c));
             used += c;
-        } else if used > budget / 3 {
+        } else if used > breadth * 5 / 6 {
             break;
         }
     }
@@ -186,6 +222,10 @@ pub fn plan(
                 }
             }
         };
+    // Bulk is worth more than the details of a problem.
+    for &i in bulk {
+        upgrade(&mut chosen, &mut used, i, &[Detail::Line], budget);
+    }
     // 2. Key frames for the worst problems, leaving room for the background.
     let limit = if noise > 0 { budget * 17 / 20 } else { budget };
     for i in 0..important {
@@ -229,6 +269,19 @@ mod tests {
             let cost = |i: usize, d: Detail| 5 + i % 7 + d as usize * 40;
             let p = plan(50, 50, budget, cost);
             assert!(p.iter().map(|&(i, d)| cost(i, d)).sum::<usize>() <= budget);
+        }
+    }
+
+    #[test]
+    fn bulk_never_replaces_what_matters() {
+        for budget in (0..3000).step_by(37) {
+            let cost = |i: usize, d: Detail| 12 + i * 5 % 17 + d as usize * 30;
+            let matters = |i: usize| i < 60;
+            let plain = plan(70, 50, budget, cost);
+            let bulk = plan_with_bulk(70, 50, budget, &[119, 118, 80], matters, cost);
+            assert!(bulk.iter().map(|&(i, d)| cost(i, d)).sum::<usize>() <= budget);
+            assert!(plain.iter().filter(|x| matters(x.0)).all(|x| bulk.iter().any(|y| x.0 == y.0)), "{budget}");
+            assert!(budget < 2500 || bulk.last().unwrap().0 == 119, "{bulk:?}");
         }
     }
 

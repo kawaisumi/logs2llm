@@ -146,6 +146,8 @@ pub struct TemplateReport {
     pub arrivals: Vec<String>,
     /// For a diff: values that are missing or became rare.
     pub departures: Vec<String>,
+    /// Holds everything of its level that came after the limit of templates.
+    pub overflow: bool,
 }
 
 /// An average that differs between the baseline and the incident.
@@ -829,6 +831,7 @@ impl Analyzer {
                 shifts,
                 arrivals,
                 departures,
+                overflow: t.overflow,
             });
         }
         // Most lines that occur once or twice are missing by chance.

@@ -1,6 +1,6 @@
 //! Writes a [`Report`] as Markdown, plain text or JSON within a token budget.
 
-use crate::budget::{plan, Detail, HeuristicCounter, TokenCounter};
+use crate::budget::{plan_with_bulk, Detail, HeuristicCounter, TokenCounter};
 use crate::diff::Change;
 use crate::ingest::time;
 use crate::slots::show_number;
@@ -61,8 +61,14 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     let mut timeline = budget >= 800;
     let fixed = counter.count(&r.assemble(&[], &excerpt, timeline)) + 8;
     let noise = order.len() - important;
-    let mut items =
-        plan(important, noise, budget.saturating_sub(fixed), |i, d| counter.count(&r.item(order[i], d, 88)) + 2);
+    let bulk = r.bulk(&order);
+    let is_error = |i: usize| report.templates[order[i]].level >= Level::Error;
+    let cost = |i: usize, d| counter.count(&r.item(order[i], d, 88)) + 2;
+    let mut items = plan_with_bulk(important, noise, budget.saturating_sub(fixed), &bulk, is_error, cost);
+    // What can go first when the estimate was too low: the background, except for the bulk.
+    let mut spare = vec![false; report.templates.len()];
+    order[important..].iter().for_each(|&i| spare[i] = true);
+    bulk.iter().for_each(|&i| spare[order[i]] = false);
     for (i, d) in &mut items {
         *d = r.useful(order[*i], *d, &excerpt);
         *i = order[*i];
@@ -89,7 +95,14 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
             x.1 = Detail::Key;
         } else {
             let keep = items.len() - (items.len() / 20).max(1);
-            items.truncate(keep);
+            let mut extra = items.len() - keep;
+            for n in (0..items.len()).rev() {
+                if extra > 0 && spare[items[n].0] {
+                    items.remove(n);
+                    extra -= 1;
+                }
+            }
+            items.truncate(items.len() - extra);
         }
     }
 }
@@ -143,6 +156,16 @@ impl Renderer<'_> {
             })
             .count();
         (all, important)
+    }
+
+    /// Positions in `order` of what makes up at least 5% of the log each, the most frequent first.
+    fn bulk(&self, order: &[usize]) -> Vec<usize> {
+        let r = self.report;
+        let count = |&i: &usize| r.templates[order[i]].count;
+        let large = |i: &usize| count(i) * 20 >= r.events && !r.templates[order[*i]].overflow;
+        let mut bulk: Vec<usize> = (0..order.len()).filter(|i| !r.is_diff && large(i)).collect();
+        bulk.sort_by_key(|i| std::cmp::Reverse(count(i)));
+        bulk
     }
 
     fn useful(&self, i: usize, detail: Detail, excerpt: &[&ExcerptLine]) -> Detail {
