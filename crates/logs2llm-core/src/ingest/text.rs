@@ -783,23 +783,27 @@ fn infer(msg: &[u8]) -> Level {
 
 /// Whether the failure word that `after` follows is a field that says there was none: `error: nil`,
 /// `failed=false`, `"error":null}`. `before` is the text in front of the word. Java prints
-/// `Payment failed: null` for a failure without a message, so only a field named `error` can be null.
+/// `Payment failed: null` for a failure without a message, so only a field named `error` can be null,
+/// and only when nothing else in the line says what went wrong.
 fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
     let named = word.eq_ignore_ascii_case(b"error") || word.eq_ignore_ascii_case(b"errors");
     let bare = after.strip_prefix(b"\\").unwrap_or(after);
     let quoted = bare.first() == Some(&b'"');
     let bare = bare.strip_prefix(b"\"").unwrap_or(bare);
-    // "Connection error: null" says what failed, "completed with error: nil" that nothing did.
+    // "Connection error: null" and "[pay] error: null" are the message itself. In "saved, error: nil"
+    // and "completed with error: nil" it is a detail.
     let front = before.trim_ascii_end();
+    let apart = matches!(front, [_, .., b',' | b';' | b'(' | b'|' | b'{']);
     let last = &front[front.iter().rposition(|b| !b.is_ascii_alphanumeric()).map_or(0, |p| p + 1)..];
-    let field = quoted || last.is_empty() || [&b"with"[..], b"and"].iter().any(|w| last.eq_ignore_ascii_case(w));
+    let linked = last.is_empty() || [&b"with"[..], b"and"].iter().any(|w| last.eq_ignore_ascii_case(w));
+    let field = quoted || apart || linked && went_well(front);
     let (assigned, value) = match bare {
         [b'=', rest @ ..] => (true, rest),
         [b':', rest @ ..] => (false, rest),
         // "done, error nil" at the end
         [b' ', rest @ ..] => {
             let nil = [&b"nil"[..], b"(nil)", b"<nil>", b"null", b"(null)"].iter().any(|v| rest.trim_ascii() == *v);
-            return named && field && nil;
+            return named && field && nil && !gone_wrong(before, quoted);
         }
         _ => return false,
     };
@@ -810,7 +814,7 @@ fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
     let no = text.eq_ignore_ascii_case(b"false");
     const EMPTY: [&[u8]; 5] = [b"nil", b"null", b"none", b"undefined", b"nullptr"];
     let nil = named && (assigned || field) && EMPTY.iter().any(|v| v.eq_ignore_ascii_case(text));
-    if !no && !nil {
+    if !no && !nil || nil && (gone_wrong(before, quoted) || gone_wrong(bare, quoted)) {
         return false;
     }
     let mut end = open + n;
@@ -826,7 +830,7 @@ fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
         end += 1;
     }
     match &value[end..] {
-        [] | [b')' | b'}' | b']' | b'"' | b'\\' | b'\n', ..] | [b'.'] => true,
+        [] | [b')' | b'}' | b']' | b'"', ..] | [b'\\', b'"', ..] | [b'.'] => true,
         [b',' | b';' | b'|', rest @ ..] => next_field(rest),
         [b' ' | b'\t', rest @ ..] => {
             let rest = rest.trim_ascii_start();
@@ -840,6 +844,90 @@ fn empty_value(before: &[u8], word: &[u8], after: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a word in `s` says that something came to its end as planned.
+fn went_well(s: &[u8]) -> bool {
+    const WORDS: [&[u8]; 14] = [
+        b"finish",
+        b"finished",
+        b"complete",
+        b"completed",
+        b"success",
+        b"successful",
+        b"successfully",
+        b"succeeded",
+        b"done",
+        b"ended",
+        b"returned",
+        b"ok",
+        b"saved",
+        b"closed",
+    ];
+    s.split(|b| !b.is_ascii_alphanumeric()).any(|w| WORDS.iter().any(|x| x.eq_ignore_ascii_case(w)))
+        || ["完成", "成功", "完了"].iter().any(|w| memmem::find(s, w.as_bytes()).is_some())
+}
+
+/// Whether the text around an empty error names a cause, in a word or in another field:
+/// `error=nil err="disk full"`, `error=nil exit=137`, `Aborted with error: null`.
+/// In doubt the line keeps the level it would have without the empty value.
+fn gone_wrong(s: &[u8], json: bool) -> bool {
+    const WORDS: [&[u8]; 12] = [
+        b"abort",
+        b"aborted",
+        b"crashed",
+        b"killed",
+        b"terminated",
+        b"cannot",
+        b"unable",
+        b"denied",
+        b"rejected",
+        b"lost",
+        b"not",
+        b"never",
+    ];
+    let part = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-');
+    let mut i = 0;
+    while i < s.len() {
+        if !part(s[i]) {
+            i += 1;
+            continue;
+        }
+        let n = s[i..].iter().take_while(|b| part(**b)).count();
+        let word = &s[i..i + n];
+        i += n;
+        let is = |all: &[&[u8]]| all.iter().any(|w| w.eq_ignore_ascii_case(word));
+        if is(&WORDS) {
+            return true;
+        }
+        let rest = &s[i..];
+        let rest = rest.strip_prefix(b"\\").unwrap_or(rest);
+        let rest = rest.strip_prefix(b"\"").unwrap_or(rest);
+        let [b'=' | b':', value @ ..] = rest else { continue };
+        let value = value.trim_ascii_start();
+        let value = value.strip_prefix(b"\\").unwrap_or(value);
+        let string = value.first() == Some(&b'"');
+        let value = value.strip_prefix(b"\"").unwrap_or(value);
+        let end = |b: &u8| if string { matches!(b, b'"' | b'\\') } else { matches!(b, b',' | b';' | b' ' | b'}') };
+        let value = &value[..value.iter().position(end).unwrap_or(value.len())];
+        let bare = value.strip_prefix(b"<").and_then(|v| v.strip_suffix(b">")).unwrap_or(value);
+        let bare = bare.strip_prefix(b"(").and_then(|v| v.strip_suffix(b")")).unwrap_or(bare);
+        let empty = [&b""[..], b"nil", b"null", b"none", b"undefined", b"false", b"0", b"-", b"nullptr"];
+        if empty.iter().any(|v| v.eq_ignore_ascii_case(bare)) {
+            continue;
+        }
+        let digits = value.iter().all(u8::is_ascii_digit);
+        let cause = is(&[b"err", b"cause", b"reason", b"exception", b"stderr", b"fault", b"error_message", b"errmsg"])
+            || is(&[b"error_msg", b"errormessage", b"last_error"]);
+        // The text of a reply is often there when all went well, too.
+        let text = !json && is(&[b"message", b"msg", b"detail", b"details", b"description"]);
+        let exit = digits && is(&[b"exit", b"exit_code", b"exitcode", b"rc", b"signal", b"errno"]);
+        let status = digits && value.len() == 3 && value[0] == b'5' && is(&[b"status", b"code", b"http_status"]);
+        if cause || text && !went_well(value) || exit || status {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `s` goes on with `key=` or `"key":`. Anything else after an empty error, a cause above
@@ -938,6 +1026,22 @@ mod tests {
             ("exception: null", Error),
             ("fatal: null", Fatal),
             ("Failure: none", Error),
+            // The cause can stand in another field or in the words around it.
+            ("error=nil err=\"disk full\"", Error),
+            ("error: null, message=\"disk full\"", Error),
+            ("saved, error: null, message=\"disk full\"", Error),
+            ("error=nil exit=137", Error),
+            ("error=nil status=503", Error),
+            ("[pay] error: null", Error),
+            ("pay - error: null", Error),
+            ("Aborted with error: null", Error),
+            ("order not completed, error: null", Error),
+            ("order done, error: null\\nCaused by: x", Error),
+            ("error=nil exit=0 err=nil status=200 took=3ms", Unknown),
+            ("error=nil message=\"upload done\"", Unknown),
+            ("[pay] reply done, error: null", Unknown),
+            ("reply {\"error\":null,\"message\":\"hello\"}", Unknown),
+            ("上傳完成 error: nil", Unknown),
             ("error: null, cause: disk full", Error),
             ("error: null, reason=disk full", Error),
             ("error: nil (disk full)", Error),

@@ -1110,6 +1110,10 @@ fn a_pause_with_lines_in_it_is_not_silence() {
             let want = format!("(lines without one: {count})");
             assert!(out.contains(&want) && !out.contains("Nothing was logged for"), "{out}");
         }
+        // The newest line first, as cloud consoles export it.
+        let newest: String = log(&fill).lines().rev().map(|l| format!("{l}\n")).collect();
+        let out = render(&analyze(newest.as_bytes()), 1000, Format::Text);
+        assert!(out.contains(&format!("(lines without one: {count})")), "{out}");
     }
     for r in [analyze(log("").as_bytes()), diff(&steady, &log(""))] {
         assert!(render(&r, 1000, Format::Text).contains("Nothing was logged for 20m"));

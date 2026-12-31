@@ -13,12 +13,15 @@ pub struct Length {
     width: i64,
     /// The bucket of the last event, which is almost always the one of the next.
     last: (i64, u64),
+    /// Events without a time since the last one that had one, and those between the bucket of the
+    /// last event and a later one, in a log that begins with the newest line.
     untimed: u64,
+    above: u64,
 }
 
 impl Default for Length {
     fn default() -> Self {
-        Length { buckets: BTreeMap::new(), width: 1000, last: (0, 0), untimed: 0 }
+        Length { buckets: BTreeMap::new(), width: 1000, last: (0, 0), untimed: 0, above: 0 }
     }
 }
 
@@ -28,7 +31,11 @@ impl Length {
     pub fn add(&mut self, ts: i64, timed: bool) {
         let bucket = ts.div_euclid(self.width);
         if bucket != self.last.0 {
+            // They lie after the earlier of the two times, whichever comes first in the log.
+            let back = self.last.1 > 0 && bucket < self.last.0;
+            let above = if back { std::mem::take(&mut self.untimed) } else { 0 };
             self.store();
+            self.above = above;
             self.last.0 = ts.div_euclid(self.width);
         }
         self.last.1 += 1;
@@ -39,7 +46,7 @@ impl Length {
         let (bucket, n) = std::mem::take(&mut self.last);
         if n > 0 {
             let entry = self.buckets.entry(bucket).or_default();
-            *entry = (entry.0 + n, entry.1.max(self.untimed));
+            *entry = (entry.0 + n, entry.1.max(self.untimed).max(std::mem::take(&mut self.above)));
         }
         while self.buckets.len() > MAX_BUCKETS {
             self.width *= 2;
