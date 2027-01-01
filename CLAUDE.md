@@ -5,6 +5,8 @@ or `unsafe`; a test enforces this). `crates/logs2llm` is the CLI.
 
 Pipeline: `ingest` (lines, JSON, timestamps, multiline) -> `mask` -> `drain` -> `ranker` / `diff`
 -> `budget` -> `render`. `engine.rs` ties them together, `redact` guards everything that leaves.
+`files` keeps the errors per minute of each input and finds what failed at the same time, `render/inputs.rs` prints it. Only the CLI
+(`inputs.rs`) walks folders.
 `slots` records the values behind each variable, `console` keeps the original text of small logs and of build output.
 
 ## Before every commit
@@ -101,3 +103,11 @@ Name the test in the rule. Each rule below came from a real bug.
     `Assisted-by: Claude`, not `Co-Authored-By`, even where a default asks for it. The default of a cloud session is the
     assistant as author, which left the owner out of 17 commits. Test: the CI job `authors` (`scripts/check-authors.sh`).
     Commits up to 62d9bc5 keep their trailer.
+24. **"At the same time" is a claim that needs a chance test.** Busy hours, steady errors and two unrelated schedules also
+    coincide. Each way to call a moment `certain` needs a test with unrelated inputs that must not pass, and a real repetition
+    that must. Tests: `files::tests::unrelated_repetition_is_not_linked`, `a_pair_that_always_fails_together_is_no_chance`,
+    `a_common_failure_is_found_and_lone_ones_are_not`.
+25. **Several inputs are not one long log.** The time between two files is no pause, a large file must not hide a small one, and
+    clocks with and without a zone or a year are not compared. What was left out or not compared is said. Tests:
+    `files.rs::the_time_between_two_files_is_no_pause`, `a_large_file_does_not_hide_a_small_one`,
+    `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.

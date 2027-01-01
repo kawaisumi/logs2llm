@@ -16,6 +16,12 @@ slower:
 logs2llm diff before.log during.log --max-tokens 1000
 ```
 
+Logs of many services in one folder? One report for all of them shows which ones failed at the same time:
+
+```sh
+logs2llm logs/ --max-tokens 4000
+```
+
 An actual report for 48,611 lines of JSON, shortened here. The cause is an INFO event that occurred 9 times:
 
 ````text
@@ -55,6 +61,9 @@ To use it as a library: `cargo add logs2llm-core`.
 logs2llm app.log
 logs2llm api.log.2.gz api.log.1 api.log --max-tokens 4000 > triage.md
 
+# All logs below a folder, in one report
+logs2llm logs/ --include '*.log' --exclude 'debug-*'
+
 # Standard input
 kubectl logs deploy/api | logs2llm
 
@@ -70,9 +79,43 @@ logs2llm app.ndjson --min-level warn --format json
 | `--max-tokens N` | Upper limit for the report, at least 50 | 4000 |
 | `--format md\|text\|json` | Output format | `md` |
 | `--min-level LEVEL` | Ignore events below `trace` … `fatal` | all |
+| `--include PATTERN` | Of a folder, read only the files whose name matches. Can be repeated | all |
+| `--exclude PATTERN` | Of a folder, leave out the files whose name matches. Can be repeated | none |
 | `--max-clusters N` | Templates kept in memory | 5000 |
 | `--no-redact` | Show secrets instead of masking them | off |
 | `-q`, `--quiet` | No size summary on standard error | off |
+
+### Folders
+
+A folder, or several files, becomes **one report within one limit**:
+
+```text
+# Log digest: 30 files
+...
+## Failures at the same time
+- 14:22 to 14:24, 4 files: orders.log 14:22 x41, payments.log 14:22 x38, stock.log 14:23 x22, web.log 14:24 x67
+- every 1h, 23 times from 00:05 to 23:05, 2 files: billing.log, export.log | could be chance
+
+## Files
+| File | Events | Errors | Shown | Worst minute |
+| --- | --- | --- | --- | --- |
+| web.log | 48210 | 97 | 81% | 14:24 x31 |
+...
+Other files: 24 without errors, 310522 events.
+```
+
+- **Failures at the same time.** The errors per minute of each file are compared with what is usual for that file. Starts within
+  three minutes of each other are listed together. It is a hint where to look: it says nothing about which one caused the
+  others, and `could be chance` marks a coincidence that unrelated errors would also produce.
+  A failure that only one file logs is not listed here, but among the errors below.
+- **Files.** Events, errors, how much of its errors the report shows, and the worst minute. Each file with errors gets its
+  most common error into the report as long as there is room. Files without room are counted.
+- **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
+  others do. Those are compared only with each other.
+- **What is read.** Subfolders, too. Hidden files, links and binary files are left out, and the report says so. A file that cannot be read is
+  named with the reason, and the rest is still reported. A file that you name yourself must be readable. At most 500 files are read.
+- Rotated files such as `api.log` and `api.log.1` stay separate rows. `diff` takes files, not folders.
+- With a limit below about 900 tokens the table is left out. For 20 files or more, allow 4000 or more.
 
 ### In CI and scripts
 
@@ -125,7 +168,7 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
 ## What it understands
 
 - **Formats, detected per line:** plain application logs, NDJSON (pino, bunyan, zap, logrus, Serilog, ECS and similar),
-  Nginx, Apache and Envoy access logs with all their extra fields, Laravel, MongoDB, Redis, Android logcat, Ruby's Logger, the
+  Nginx, Apache and Envoy access logs with all their extra fields, Apache error logs, Laravel, MongoDB, Redis, Android logcat, Ruby's Logger, the
   .NET console, syslog, logfmt, klog, UTF-16 files from PowerShell, and the wrappers added by Docker, CRI,
   `kubectl` and GitHub Actions.
 - **Times** are converted to UTC when the log states an offset, and otherwise shown as written. The report says which.

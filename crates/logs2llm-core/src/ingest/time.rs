@@ -147,6 +147,18 @@ pub fn parse(s: &[u8], year: &mut i32) -> Option<(i64, usize)> {
     }
     if a.is_ascii_uppercase() {
         if d == b' ' {
+            if [b"Sun", b"Mon", b"Tue", b"Wed", b"Thu", b"Fri", b"Sat"].contains(&&[a, b, c]) {
+                // Apache errors: Sun Jan 02 03:04:05.678901 2026
+                let day = if s.get(8) == Some(&b' ') { num(s, 9, 1)? } else { num(s, 8, 2)? };
+                if s.get(7) != Some(&b' ') || s.get(10) != Some(&b' ') {
+                    return None;
+                }
+                let (secs, ms, end) = clock(s, 11)?;
+                let y = num(s, end + 1, 4).filter(|y| s[end] == b' ' && *y >= 1970)?;
+                let t = millis(y, month(&s[4..])?, day, secs, ms)?;
+                *year = y as i32;
+                return Some((t, end + 5));
+            }
             // Jan  2 03:04:05 or Jan 02 03:04:05
             let mo = month(s)?;
             let day = if e == b' ' { num(s, 5, 1)? } else { num(s, 4, 2)? };
@@ -224,6 +236,18 @@ mod tests {
     fn p(s: &str) -> Option<(String, usize)> {
         let mut y = NO_YEAR;
         parse(s.as_bytes(), &mut y).map(|(t, n)| (format(t, true), n))
+    }
+
+    #[test]
+    fn apache_errors() {
+        let day = "2005-12-04 04:47:44".to_string();
+        assert_eq!(p("Sun Dec 04 04:47:44 2005] [x"), Some((day.clone(), 24)));
+        assert_eq!(p("Sun Dec  4 04:47:44.123456 2005"), Some((day, 31)));
+        for s in
+            ["Sun Dec 04 04:47:44", "Sun Dec 04 04:47:44 200", "Sun Dec", "Sun Dec 04 04:47:44x2005", "Sunny Dec 04"]
+        {
+            assert_eq!(p(s), None, "{s}");
+        }
     }
 
     #[test]

@@ -149,6 +149,14 @@ impl Renderer<'_> {
             Some(step) => {
                 format!("every {}, {} times from {from} to {}", duration(step), i.times, self.minute(i.last))
             }
+            None if !i.at.is_empty() => {
+                let at = i.at.iter().enumerate().map(|(n, &t)| match n {
+                    0 => self.minute(t),
+                    _ if same_day(i.at[n - 1], t) => clock(t),
+                    _ => self.minute(t),
+                });
+                format!("{} times ({})", i.times, at.collect::<Vec<_>>().join(", "))
+            }
             None => format!("{} times from {from} to {}", i.times, self.minute(i.last)),
         }
     }
@@ -157,6 +165,7 @@ impl Renderer<'_> {
         let max = if self.options.max_tokens < 1500 { 4 } else { 8 };
         let names = i.members.iter().take(max).map(|m| match i.times {
             1 => format!("{} {} x{}", self.file(m.file), clock(m.start), m.errors),
+            n if m.times < n => format!("{} ({} of {n})", self.file(m.file), m.times),
             _ => self.file(m.file),
         });
         let mut s = format!("- {}, {} files: {}", self.when(i), i.members.len(), names.collect::<Vec<_>>().join(", "));
@@ -177,7 +186,11 @@ impl Renderer<'_> {
     fn json_moment(&self, i: &Incident) -> Value {
         let names = i.members.iter().take(12).map(|m| {
             let name = clip(&self.report.files[m.file].name, 60);
-            json!({"name": name, "start": time::format(m.start, true), "errors": m.errors})
+            let mut file = json!({"name": name, "start": time::format(m.start, true), "errors": m.errors});
+            if i.times > 1 {
+                file["times"] = json!(m.times);
+            }
+            file
         });
         let mut m = Map::new();
         m.insert("start".into(), json!(time::format(i.start, true)));
@@ -188,6 +201,9 @@ impl Renderer<'_> {
         if i.times > 1 {
             m.insert("times".into(), json!(i.times));
             m.insert("last".into(), json!(time::format(i.last, true)));
+        }
+        if !i.at.is_empty() {
+            m.insert("at".into(), json!(i.at.iter().map(|&t| time::format(t, true)).collect::<Vec<_>>()));
         }
         if let Some(step) = i.every {
             m.insert("every_minutes".into(), json!(step / 60_000));
@@ -221,6 +237,10 @@ impl Renderer<'_> {
             0 => {}
             n => parts.push(format!("some errors of {} that fail all the time", files(n))),
         }
+        let (no_year, all) = (count(&|f| f.no_year), count(&|f| f.time_range.is_some()));
+        if no_year > 0 && no_year < all {
+            parts.push(format!("{} without a year with those that have one", files(no_year)));
+        }
         let timed = |zone| count(&|f| f.time_range.is_some() && f.zone == zone);
         let mut s = match parts.is_empty() {
             true => String::new(),
@@ -228,8 +248,9 @@ impl Renderer<'_> {
         };
         if timed(Zone::Utc) > 0 && timed(Zone::AsWritten) > 0 {
             let sep = if s.is_empty() { "" } else { " " };
-            let n = files(timed(Zone::AsWritten));
-            let _ = write!(s, "{sep}The times of {n} name no zone, so these were compared only with each other.");
+            let n = timed(Zone::AsWritten);
+            let but = if n == 1 { "it was not compared" } else { "these were compared only with each other" };
+            let _ = write!(s, "{sep}The times of {} name no zone, so {but}.", files(n));
         }
         (!s.is_empty()).then_some(s)
     }

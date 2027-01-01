@@ -5,8 +5,11 @@ use crate::{Level, Zone};
 use std::collections::HashMap;
 
 const MINUTE: i64 = 60_000;
+/// Times without a year are given one before this.
+const YEAR_2001: i64 = 978_307_200_000;
 /// Starts at most this many minutes apart belong together.
 const NEAR: i64 = 3;
+const DAY: i64 = 1440;
 /// Minutes with errors that are remembered, for one input and for all.
 const MAX_MINUTES: usize = 50_000;
 const MAX_ALL_MINUTES: usize = 1_000_000;
@@ -32,6 +35,8 @@ pub struct FileReport {
     /// Milliseconds since the Unix epoch.
     pub time_range: Option<(i64, i64)>,
     pub zone: Zone,
+    /// The times do not name the year.
+    pub no_year: bool,
     /// Start and error count of the minute with the most errors.
     pub worst_minute: Option<(i64, u32)>,
     /// The minutes of some errors were not remembered.
@@ -65,6 +70,8 @@ pub struct Incident {
     pub last: i64,
     /// Distance between two times, when it is always the same.
     pub every: Option<i64>,
+    /// When it happened, if that is a few times without a schedule.
+    pub at: Vec<i64>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +82,8 @@ pub struct Member {
     pub start: i64,
     /// Errors in such minutes around then.
     pub errors: u64,
+    /// At how many of the [`Incident::times`] it failed.
+    pub times: usize,
 }
 
 /// Collected while an input is read.
@@ -143,6 +152,16 @@ impl FileStats {
         }
     }
 
+    /// Syslog and Android write no year.
+    fn no_year(&self) -> bool {
+        self.zones[1] == 0 && self.range.0 < YEAR_2001
+    }
+
+    /// Whether events of this input lie on both sides.
+    pub fn spans(&self, from: i64, to: i64) -> bool {
+        self.range.0 <= from && self.range.1 >= to
+    }
+
     /// Minutes from the first event to the last.
     fn span(&self) -> i64 {
         if self.range.0 > self.range.1 {
@@ -159,6 +178,7 @@ impl FileStats {
             unknown_levels: self.unknown * 2 > self.events,
             time_range: (self.range.0 <= self.range.1).then_some(self.range),
             zone: self.zone(),
+            no_year: self.range.0 <= self.range.1 && self.no_year(),
             worst_minute: self.minutes.iter().rev().max_by_key(|m| m.1).map(|m| (m.0 as i64 * MINUTE, m.1)),
             partial: self.partial,
             counted: self.counted,
@@ -193,6 +213,7 @@ impl FileStats {
             file,
             start: first * MINUTE,
             errors: n as u64,
+            times: 1,
         })
     }
 
@@ -247,19 +268,24 @@ pub(crate) struct Kind<'a> {
 /// Finds the moments when several inputs began to fail, most telling first.
 pub(crate) fn incidents(files: &[FileStats], kinds: &[Kind]) -> Vec<Incident> {
     let mut all = Vec::new();
+    let mut starts = Starts::new();
     // Clocks with and without a time zone cannot be compared.
-    for zone in [Zone::Utc, Zone::AsWritten] {
-        let same: Vec<usize> = (0..files.len()).filter(|&i| files[i].span() > 0 && files[i].zone() == zone).collect();
+    for (zone, no_year) in [(Zone::Utc, false), (Zone::AsWritten, false), (Zone::AsWritten, true)] {
+        let like = |f: &FileStats| f.span() > 0 && f.zone() == zone && f.no_year() == no_year;
+        let same: Vec<usize> = (0..files.len()).filter(|&i| like(&files[i])).collect();
         if same.len() > 1 {
-            together(files, &same, kinds, &mut all);
+            together(files, &same, kinds, &mut starts, &mut all);
         }
     }
-    let mut all = repeats(all);
+    let mut all = repeats(all, &starts, files);
     all.sort_by_key(|i| (!i.certain, i.times > 2, std::cmp::Reverse(i.members.len()), i.start));
     all
 }
 
-fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], out: &mut Vec<Incident>) {
+/// The minutes at which each input began to fail.
+type Starts = HashMap<usize, Vec<i64>>;
+
+fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], starts: &mut Starts, out: &mut Vec<Incident>) {
     let mut episodes: Vec<(usize, Episode)> = Vec::new();
     // For starts up to so many minutes apart and each number of inputs, the probability that
     // so many begin to fail around one given moment.
@@ -274,6 +300,9 @@ fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], out: &mut Vec<I
             for k in (0..odds.len()).rev() {
                 odds[k] = odds[k] * (1.0 - p) + if k > 0 { odds[k - 1] * p } else { 0.0 };
             }
+        }
+        if !found.is_empty() {
+            starts.insert(i, found.iter().map(|e| e.start).collect());
         }
         episodes.extend(found.into_iter().map(|e| (i, e)));
     }
@@ -325,8 +354,10 @@ fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], out: &mut Vec<I
         };
         let chance = odds.iter().enumerate().map(chance).fold(1.0, f64::min);
         let certain = chance < CHANCE || !shared.is_empty();
-        let mut members: Vec<Member> =
-            part.iter().map(|(file, e)| Member { file: *file, start: e.start * MINUTE, errors: e.errors }).collect();
+        let mut members: Vec<Member> = part
+            .iter()
+            .map(|(file, e)| Member { file: *file, start: e.start * MINUTE, errors: e.errors, times: 1 })
+            .collect();
         if certain {
             // Once the moment is known, fewer errors are enough to belong to it.
             let more = same.iter().zip(&usual).filter(|(&i, _)| !part.iter().any(|x| x.0 == i));
@@ -341,12 +372,58 @@ fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], out: &mut Vec<I
             times: 1,
             last: start * MINUTE,
             every: None,
+            at: Vec::new(),
         });
     }
 }
 
+/// How many of the starts `a` have one of `b` near them, if `b` is moved by `shift` minutes.
+fn meetings(a: &[i64], b: &[i64], shift: i64) -> usize {
+    let mut from = 0;
+    let near = |at: &&i64| {
+        while from < b.len() && b[from] + shift < **at - NEAR {
+            from += 1;
+        }
+        from < b.len() && b[from] + shift <= **at + NEAR
+    };
+    a.iter().filter(near).count()
+}
+
+/// Whether two inputs fail together so often that it is no chance, although one moment alone may be.
+fn linked(a: &[i64], b: &[i64], span: i64, pairs: f64) -> bool {
+    let (a, b) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let k = meetings(a, b, 0);
+    if k < 2 {
+        return false;
+    }
+    // Errors crowd into busy hours, so what counts is how often `b` fails in the hour before and after.
+    let hour = |at: &i64| {
+        let from = b.partition_point(|x| *x < at - 60);
+        let all = b[from..].iter().take_while(|x| **x <= at + 60);
+        all.filter(|x| (**x - at).abs() > NEAR).count()
+    };
+    let width = (2 * NEAR + 1) as f64;
+    let local = a.iter().map(hour).sum::<usize>() as f64 * width / (121.0 - width);
+    let even = (a.len() * b.len()) as f64 * width / span.max(1) as f64;
+    let p = (local.max(even) / a.len() as f64).min(1.0);
+    // Probability of k or more of a.len().
+    let mut odds = vec![0.0; a.len() + 1];
+    odds[0] = 1.0;
+    for _ in a {
+        for i in (0..odds.len()).rev() {
+            odds[i] = odds[i] * (1.0 - p) + if i > 0 { odds[i - 1] * p } else { 0.0 };
+        }
+    }
+    if odds[k..].iter().sum::<f64>() * pairs >= CHANCE {
+        return false;
+    }
+    // Two schedules that happen to run at the same minute meet again after every period.
+    let shifts = (2 * NEAR + 2..=200).chain(DAY - NEAR..=DAY + NEAR);
+    shifts.flat_map(|s| [s, -s]).all(|s| 2 * meetings(a, b, s) <= k)
+}
+
 /// Joins moments with mostly the same inputs, such as a job that fails every hour.
-fn repeats(mut all: Vec<Incident>) -> Vec<Incident> {
+fn repeats(mut all: Vec<Incident>, starts: &Starts, files: &[FileStats]) -> Vec<Incident> {
     all.sort_by_key(|i| (std::cmp::Reverse(i.members.len()), i.start));
     let mut groups: Vec<Vec<Incident>> = Vec::new();
     for i in all {
@@ -361,14 +438,29 @@ fn repeats(mut all: Vec<Incident>) -> Vec<Incident> {
         }
     }
     let mut out = Vec::new();
+    let pairs = (starts.len() * starts.len().saturating_sub(1) / 2) as f64;
     for mut g in groups {
+        let mut seen: HashMap<usize, usize> = HashMap::new();
+        g.iter().flat_map(|i| &i.members).for_each(|m| *seen.entry(m.file).or_default() += 1);
+        if g.len() > 1 && !g.iter().any(|i| i.certain) {
+            let mut often: Vec<(usize, usize)> = seen.iter().map(|(f, n)| (*f, *n)).filter(|x| x.1 > 1).collect();
+            often.sort_by_key(|(f, n)| (std::cmp::Reverse(*n), *f));
+            often.truncate(4);
+            let linked = |a: usize, b: usize| {
+                let span = files[a].span().max(files[b].span());
+                starts.get(&a).zip(starts.get(&b)).is_some_and(|(a, b)| linked(a, b, span, pairs))
+            };
+            if (1..often.len()).any(|i| (0..i).any(|j| linked(often[i].0, often[j].0))) {
+                g.iter_mut().for_each(|i| i.certain = true);
+            }
+        }
         if g.len() < 3 {
             out.append(&mut g);
             continue;
         }
-        let mut starts: Vec<i64> = g.iter().map(|i| i.start).collect();
-        starts.sort_unstable();
-        let steps: Vec<i64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        let mut began: Vec<i64> = g.iter().map(|i| i.start).collect();
+        began.sort_unstable();
+        let steps: Vec<i64> = began.windows(2).map(|w| w[1] - w[0]).collect();
         let mut sorted = steps.clone();
         sorted.sort_unstable();
         let step = sorted[sorted.len() / 2];
@@ -378,19 +470,24 @@ fn repeats(mut all: Vec<Incident>) -> Vec<Incident> {
             runs > 0 && (s - runs * step).abs() <= NEAR * MINUTE
         });
         let certain = g.iter().any(|i| i.certain);
-        let (times, last) = (g.len(), starts[starts.len() - 1]);
+        let (times, last) = (g.len(), began[began.len() - 1]);
+        let every = (steady && step > 2 * NEAR * MINUTE).then_some(step);
         // The largest comes first. It stands for all, with the time of the first.
         let first = g.swap_remove(0);
-        let shift = starts[0] - first.start;
+        let shift = began[0] - first.start;
+        let member = |m: &Member| Member { start: m.start + shift, times: seen[&m.file], ..*m };
+        let mut members: Vec<Member> = first.members.iter().map(member).collect();
+        members.sort_by_key(|m| std::cmp::Reverse(m.times));
         out.push(Incident {
-            start: starts[0],
+            start: began[0],
             end: first.end + shift,
-            members: first.members.iter().map(|m| Member { start: m.start + shift, ..*m }).collect(),
+            members,
             certain,
             shared: Vec::new(),
             times,
             last,
-            every: (steady && step > 2 * NEAR * MINUTE).then_some(step),
+            every,
+            at: if every.is_none() && times <= 6 { began } else { Vec::new() },
         });
     }
     out
@@ -399,8 +496,6 @@ fn repeats(mut all: Vec<Incident>) -> Vec<Incident> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const DAY: i64 = 1440;
 
     /// A small generator, so that every run is the same.
     struct Dice(u64);
@@ -509,5 +604,35 @@ mod tests {
         }
         let all = incidents(&files, &[]);
         assert!(all.len() == 2 && all.iter().all(|i| i.members.len() == 4), "{all:?}");
+    }
+
+    #[test]
+    fn a_pair_that_always_fails_together_is_no_chance() {
+        let a = [20, 60, 140, 170, 265];
+        // Alone once, and up to two minutes later.
+        let b = [20, 42, 62, 141, 170, 267];
+        assert!(linked(&a, &b, 300, 3.0));
+        assert!(!linked(&a[..1], &b, 300, 3.0));
+        assert!(!linked(&a, &[22, 100, 150, 220], 300, 3.0));
+    }
+
+    #[test]
+    fn unrelated_repetition_is_not_linked() {
+        // Two schedules at the same minute of the hour.
+        let hourly: Vec<i64> = (0..24).map(|h| h * 60 + 5).collect();
+        let other: Vec<i64> = (0..24).map(|h| h * 60 + 7).collect();
+        let daily: Vec<i64> = (0..14).map(|d| d * DAY + 125).collect();
+        assert!(!linked(&hourly, &other, DAY, 1.0) && !linked(&daily, &daily, 14 * DAY, 1.0));
+        // Errors of two busy hours a day, in files that have nothing to do with each other.
+        let mut dice = Dice(9);
+        let mut busy = || {
+            let mut all: Vec<i64> =
+                (0..10).flat_map(|d| (0..4).map(move |_| d)).map(|d| d * DAY + dice.below(120) as i64).collect();
+            all.sort_unstable();
+            all.dedup_by(|a, b| *a - *b <= NEAR);
+            all
+        };
+        let wrong = (0..1000).filter(|_| linked(&busy(), &busy(), 10 * DAY, 1.0)).count();
+        assert!(wrong <= 10, "{wrong}");
     }
 }

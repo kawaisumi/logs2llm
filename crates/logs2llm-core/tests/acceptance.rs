@@ -651,7 +651,7 @@ fn log_writers_are_recognized() {
     fn at(s: usize) -> String {
         format!("{:02}:{:02}:{:02}", 10 + s / 3600, s / 60 % 60, s % 60)
     }
-    let writers: [(&str, bool, Line); 7] = [
+    let writers: [(&str, bool, Line); 11] = [
         ("laravel", true, |s, l, m| format!("[2026-05-01 {}] production.{l}: {m}", at(s))),
         ("ruby logger", true, |s, l, m| format!("{}, [2026-05-01T{}.123456 #41] {l:>5} -- : {m}", &l[..1], at(s))),
         ("mongodb", true, |s, l, m| {
@@ -662,6 +662,17 @@ fn log_writers_are_recognized() {
             let sign = if l == "ERROR" { '#' } else { '*' };
             format!("1:M 01 May 2026 {}.123 {sign} {m}", at(s))
         }),
+        ("apache 2.2", true, |s, l, m| {
+            let l = if l == "INFO" { "notice" } else { "error" };
+            format!("[Fri May 01 {} 2026] [{l}] {m}", at(s))
+        }),
+        ("apache 2.4", true, |s, l, m| {
+            let l = if l == "INFO" { "mpm_event:notice" } else { "core:error" };
+            format!("[Fri May 01 {}.123456 2026] [{l}] [pid 41:tid 7] {m}", at(s))
+        }),
+        // Nothing tells the day from the year, but the level is clear.
+        ("spark", false, |s, l, m| format!("26/05/01 {} {l} shop.Svc: {m}", at(s))),
+        ("hadoop, old", false, |s, l, m| format!("260501 {} 148 {l} shop.Svc: {m}", at(s).replace(':', ""))),
         ("android", true, |s, l, m| format!("05-01 {}.123  1412  1460 {} ShopSvc: {m}", at(s), &l[..1])),
         ("android, brief", false, |_, l, m| format!("{}/ShopSvc( 1412): {m}", &l[..1])),
         (".net", false, |_, l, m| format!("{}: Shop.Worker[0]\n      {m}", if l == "ERROR" { "fail" } else { "info" })),

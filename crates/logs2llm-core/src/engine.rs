@@ -846,7 +846,11 @@ impl Analyzer {
 
     fn report(mut self, is_diff: bool) -> Report {
         let total = self.events[1];
-        let cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        let mut cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        if self.files.len() > 1 && !is_diff {
+            // The time between two files is no pause of either.
+            cover[1].keep(|from, to| self.files.iter().any(|f| f.spans(from, to)));
+        }
         let (before, now) = (cover[0].length, cover[1].length);
         // A few seconds say nothing about how long a log is.
         let timed = is_diff && before >= 60_000 && now >= 1000;

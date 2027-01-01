@@ -106,6 +106,30 @@ fn what_was_not_compared_is_admitted() {
     assert!(render(&r, 4000, Format::Json).contains("files_not_compared"));
 }
 
+/// Files of different days are no outage, and a year that is missing is not the year 2000.
+#[test]
+fn the_time_between_two_files_is_no_pause() {
+    let day = |d: &str| join(service("a", "Z")).replace("2026-03-04", d);
+    let old: String =
+        (0..600).map(|i| format!("Mar  4 {:02}:{:02}:00 web sshd[7]: closed\n", i / 60, i % 60)).collect();
+    let few: String = (0..5).map(|i| format!("2026-06-01T10:00:0{i}Z INFO up\n")).collect();
+    let files = [("a.log", day("2026-03-04")), ("b.log", day("2026-03-20")), ("old.log", old), ("few.log", few)];
+    let files: Vec<_> = files.into_iter().map(|(n, l)| (n.to_string(), l)).collect();
+    for n in 2..=4 {
+        for format in ALL {
+            let out = render(&report(&files[..n]), 1000, format);
+            assert!(!out.contains("logged for") && !out.contains("known time for"), "{out}");
+            assert!(n < 3 || out.contains("1 file without a year"), "{out}");
+        }
+    }
+    // A pause inside one file is still one.
+    let mut log = service("a", "Z");
+    log.retain(|(s, _)| !(30_000..60_000).contains(s));
+    let files = [("a.log".to_string(), join(log)), ("b.log".to_string(), day("2026-03-20"))];
+    let out = render(&report(&files), 1000, Format::Text);
+    assert!(out.contains("Nothing was logged for 8.") && out.contains("from 2026-03-04 08:1"), "{out}");
+}
+
 /// A file of a few lines counts as much as one of a million.
 #[test]
 fn a_large_file_does_not_hide_a_small_one() {
@@ -241,4 +265,39 @@ fn many_files_stay_fast() {
         }
         assert!(start.elapsed() < limit, "{name}: {:?}", start.elapsed());
     }
+}
+
+/// The same three failures, written down by three services with their own ideas of a time.
+#[test]
+fn notations_of_time_do_not_matter() {
+    let base = 1_790_000_000i64 / 60 * 60;
+    let failures = [[20, 63, 151], [20, 64, 151], [21, 63, 153]];
+    let stamp = |form: usize, t: i64, level: &str, text: &str| {
+        let (h, m, s) = (t / 3600 % 24, t / 60 % 60, t % 60);
+        match form {
+            // 1790000000 is 2026-09-21 14:13:20 UTC.
+            0 => format!("2026-09-21T{:02}:{m:02}:{s:02}+0300 {} {text}\n", h + 3, level.to_uppercase()),
+            1 => format!("{{\"ts\":{},\"level\":\"{level}\",\"msg\":\"{text}\"}}\n", t * 1000),
+            _ => format!("21/Sep/2026:{:02}:{m:02}:{s:02} -0500 [{level}] {text}\n", h - 5),
+        }
+    };
+    let log = |form: usize| {
+        let mut out = String::new();
+        for minute in 0..240 {
+            out += &stamp(form, base + minute * 60, "info", "served a page");
+            if failures[form].contains(&minute) {
+                (1..30)
+                    .for_each(|s| out += &stamp(form, base + minute * 60 + s, "error", "no connection to the store"));
+            }
+        }
+        out
+    };
+    let names = ["web.log", "pay.log", "stock.log"];
+    let files: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.to_string(), log(i))).collect();
+    let r = report(&files);
+    assert_eq!(r.incidents.len(), 1, "{:?}", r.incidents);
+    let i = &r.incidents[0];
+    assert!(i.certain && i.times == 3 && i.members.len() == 3 && i.at.len() == 3, "{i:?}");
+    let text = render(&r, 4000, Format::Text);
+    assert!(text.contains("- 3 times (14:33, 15:16, 16:44), 3 files: "), "{text}");
 }

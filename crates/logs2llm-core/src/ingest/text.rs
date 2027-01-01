@@ -305,7 +305,7 @@ fn redis_warning(msg: &[u8]) -> Level {
 
 /// Whether the line is one of a logger, although it has no time.
 pub fn has_logger(line: &[u8]) -> bool {
-    dotnet_header(line).is_some() || logcat(line).is_some()
+    dotnet_header(line).is_some() || logcat(line).is_some() || late_level(line).is_some()
 }
 
 pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
@@ -413,6 +413,16 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
                 msg = pos;
                 continue;
             }
+            // Apache: "[core:error]"
+            if ts.is_some() && pos > 0 && line[pos - 1] == b'[' {
+                if let Some((l, n)) = module_level(rest) {
+                    level = Some(l);
+                    pos += n;
+                    pos += closers(&line[pos..]);
+                    msg = pos;
+                    continue;
+                }
+            }
             let n = word_len(rest);
             let bracketed = pos > 0 && matches!(line[pos - 1], b'[' | b'(' | b'=' | b'"');
             // Celery: "INFO/MainProcess]"
@@ -451,7 +461,7 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     while matches!(line.get(msg), Some(b' ' | b'\t')) {
         msg += 1;
     }
-    let level = level.or_else(|| tool_level(&line[msg..]));
+    let level = level.or_else(|| tool_level(&line[msg..])).or_else(|| late_level(line).filter(|_| ts.is_none()));
     Header { ts, zoned, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
 }
 
@@ -459,6 +469,34 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
 pub fn states_level(line: &[u8]) -> bool {
     let word = line.trim_ascii_start().split(|b| !b.is_ascii_alphabetic()).next().unwrap_or_default();
     [&b"FATAL"[..], b"ERROR", b"CRITICAL", b"PANIC"].contains(&word)
+}
+
+/// `core:error` in front of a closing bracket: the level, and the length of both words.
+fn module_level(s: &[u8]) -> Option<(Level, usize)> {
+    let end = memchr::memchr(b']', &s[..s.len().min(48)])?;
+    let colon = memchr::memchr(b':', &s[..end])?;
+    let named = s[..colon].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    Level::from_word(&s[colon + 1..end]).filter(|_| named).map(|l| (l, end))
+}
+
+/// The level behind numbers that may be a time in a form that is not known, such as
+/// `17/06/09 20:10:40 INFO x`, where nothing tells the day from the year.
+fn late_level(line: &[u8]) -> Option<Level> {
+    if !line.first()?.is_ascii_digit() {
+        return None;
+    }
+    let near = &line[..line.len().min(64)];
+    let mut clock = false;
+    for word in near.split(|b| matches!(b, b' ' | b'\t' | b'|')).filter(|w| !w.is_empty()).take(5) {
+        if word.iter().all(|b| b.is_ascii_digit() || matches!(b, b'/' | b':' | b'.' | b',' | b'-' | b'[' | b']')) {
+            clock |= word.iter().filter(|b| b.is_ascii_digit()).count() >= 6;
+            continue;
+        }
+        let word = word.trim_ascii_end();
+        let word = word.strip_prefix(b"[").and_then(|w| w.strip_suffix(b"]")).unwrap_or(word);
+        return Level::from_word(word).filter(|_| clock && word.len() > 2 && word.iter().all(u8::is_ascii_uppercase));
+    }
+    None
 }
 
 /// Length of `/MainProcess` in front of a closing bracket.

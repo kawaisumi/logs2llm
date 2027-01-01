@@ -467,6 +467,10 @@ impl Renderer<'_> {
 
     fn timeline(&self, s: &mut String) {
         let r = self.report;
+        // Times without a year do not fit on one line with the others.
+        if r.files.iter().any(|f| f.no_year) && r.files.iter().any(|f| f.time_range.is_some() && !f.no_year) {
+            return;
+        }
         let step = r.timeline.len().div_ceil(12).max(1);
         let rows: Vec<(i64, u32)> = r.timeline.chunks(step).map(|c| (c[0].0, c.iter().map(|x| x.2).sum())).collect();
         if rows.len() < 3 || rows.iter().map(|x| x.1 as u64).sum::<u64>() < 10 {

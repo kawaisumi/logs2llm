@@ -74,7 +74,8 @@ impl Length {
                 let far = if turn % 2 == 0 { &mut cover.after } else { &mut cover.before };
                 let untimed = after(if turn % 2 == 0 { all[cut - 1].0 } else { -all[cut].0 });
                 let gap = (all[cut].0 - all[cut - 1].0).saturating_mul(self.width);
-                *far = Far { events: far.events + n, gap, untimed };
+                let at = if turn % 2 == 0 { all[cut - 1].0 } else { -all[cut].0 };
+                *far = Far { events: far.events + n, gap, at: at.saturating_mul(self.width), untimed };
             }
             all.truncate(cut);
             all.reverse();
@@ -118,13 +119,32 @@ pub struct Cover {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Far {
     pub events: u64,
-    /// The time between them and the rest.
+    /// The time between them and the rest, and when it began.
     pub gap: i64,
+    pub at: i64,
     /// Events without a known time in the gap.
     pub untimed: u64,
 }
 
 impl Cover {
+    /// Forgets the gaps, given by their begin and end, that `real` does not confirm.
+    pub(crate) fn keep(&mut self, real: impl Fn(i64, i64) -> bool) {
+        // The steps in which times are counted can be wide, so look at the middle.
+        let inside = |(at, gap): (i64, i64)| gap > 0 && real(at + gap / 3, at + gap - gap / 3);
+        let all = [self.pause, self.next_pauses[0], self.next_pauses[1], self.next_pauses[2]];
+        let mut kept: Vec<_> = all.into_iter().zip(self.untimed).filter(|(p, _)| inside(*p)).collect();
+        // All that is known about the others is that they are no longer than the last of these.
+        kept.resize(4, ((0, all[3].1), 0));
+        self.pause = kept[0].0;
+        self.next_pauses = [kept[1].0, kept[2].0, kept[3].0];
+        self.untimed = [kept[0].1, kept[1].1, kept[2].1, kept[3].1];
+        for far in [&mut self.before, &mut self.after] {
+            if !inside((far.at, far.gap)) {
+                *far = Far::default();
+            }
+        }
+    }
+
     /// The pause, when nothing like it is in the `baseline`.
     pub fn new_pause(&self, baseline: &Cover) -> Option<(i64, i64)> {
         let gap = self.pause.1;
@@ -222,7 +242,7 @@ mod tests {
         let down = cover(&mut (0..3600).filter(|s| !(600..1800).contains(s)));
         assert_eq!(down.new_pause(&base), Some((599_000, 1_201_000)));
         let late = cover(&mut (0..300).chain(3500..3503));
-        assert_eq!(late.after, Far { events: 3, gap: 3_201_000, untimed: 0 });
+        assert_eq!(late.after, Far { events: 3, gap: 3_201_000, at: late.after.at, untimed: 0 });
         // Fifteen minutes in a day, when nothing else stops for more than a few seconds.
         let day = cover(&mut (0..86_400).step_by(5));
         let down = cover(&mut (0..86_400).step_by(5).filter(|s| !(40_000..40_900).contains(s)));
@@ -233,7 +253,7 @@ mod tests {
         assert_eq!(cover(&mut (0..4).flat_map(|h| (0..40).map(move |s| h * 3600 + s))).own_pauses().0, []);
         assert_eq!(cover(&mut (0..4).flat_map(|d| (0..9000).map(move |s| d * 86_400 + s * 4))).own_pauses().0, []);
         let early = cover(&mut (0..1).chain(5000..5300));
-        assert_eq!(early.before, Far { events: 1, gap: 5_000_000, untimed: 0 });
+        assert_eq!(early.before, Far { events: 1, gap: 5_000_000, at: 0, untimed: 0 });
     }
 
     #[test]

@@ -9,6 +9,8 @@
   time grows in proportion to the input; a small gzip file can still unpack to a very large log. Terminal control
   characters and invisible Unicode are removed, before secrets are searched for and also from file names. The core crate contains no `unsafe` code and no file, network,
   process or environment access.
+- **What lies next to your logs.** In a folder, links are not followed and hidden files such as `.env` are not read. Every other text
+  file is, so point logs2llm at a folder of logs or use `--include`. The report shows file names, not where the folder is.
 - **The AI that reads the report.** In Markdown, log text is always inside code that it cannot close, so it cannot add links or
   images. Summaries label it as untrusted.
   A model can still be misled by what a log says, so do not let one act on a report without review.
