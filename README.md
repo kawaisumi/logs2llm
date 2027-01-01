@@ -107,11 +107,14 @@ Other files: 24 without errors, 310522 events.
 - **Failures at the same time.** The errors per minute of each file are compared with what is usual for that file. Starts within
   three minutes of each other are listed together. It is a hint where to look: it says nothing about which one caused the
   others, and `could be chance` marks a coincidence that unrelated errors would also produce.
+  When unrelated files fail mostly in the same busy hours, a link without that mark can still be chance.
   A failure that only one file logs is not listed here, but among the errors below.
+- **Gaps between files.** When one file ends and the next begins much later: `No file has a time from ... to ... (2.0h):
+  app.log.1 ends, app.log begins.` A single file that falls silent while others go on is not reported.
 - **Files.** Events, errors, how much of its errors the report shows, and the worst minute. Each file with errors gets its
   most common error into the report as long as there is room. Files without room are counted.
 - **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
-  others do. Those are compared only with each other.
+  others do. Those are compared only with each other. Of a file that fails all the time, only the worst moments are compared.
 - **What is read.** Subfolders, too. Hidden files, links and binary files are left out, and the report says so. A file that cannot be read is
   named with the reason, and the rest is still reported. A file that you name yourself must be readable. At most 500 files are read.
 - Rotated files such as `api.log` and `api.log.1` stay separate rows. `diff` takes files, not folders.

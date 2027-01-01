@@ -3,6 +3,7 @@
 mod length;
 
 use crate::{ranker, Level};
+pub(crate) use length::silent;
 pub use length::{Cover, Far, Length};
 use serde::Serialize;
 

@@ -404,6 +404,7 @@ impl Renderer<'_> {
                     *last += &format!(" No other pause in this log is longer than {}.", duration(usual));
                 }
             }
+            notes.extend(self.report.between.iter().map(|&g| self.between(g)));
             return notes;
         }
         if let Some((from, gap)) = now.new_pause(base) {

@@ -301,3 +301,112 @@ fn notations_of_time_do_not_matter() {
     let text = render(&r, 4000, Format::Text);
     assert!(text.contains("- 3 times (14:33, 15:16, 16:44), 3 files: "), "{text}");
 }
+
+/// Logs of a day, one line per `step` minutes, with errors at the given minutes.
+fn days_with(days: usize, step: usize, errors: &[(usize, usize)]) -> String {
+    let at = |m: usize, s: usize| format!("2026-05-{:02} {:02}:{:02}:{s:02}", 1 + m / 1440, m / 60 % 24, m % 60);
+    let mut log: Vec<String> = (0..days * 1440).step_by(step).map(|m| at(m, 0) + " INFO ok\n").collect();
+    for &(m, n) in errors {
+        log.extend((0..n).map(|i| at(m, i * 60 / n) + " ERROR step failed\n"));
+    }
+    log.sort();
+    log.concat()
+}
+
+fn numbers(seed: u64) -> impl FnMut(usize) -> usize {
+    let mut x = seed;
+    move |n| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    }
+}
+
+/// A clock that is not set yet makes a log of a day years long. That must neither turn a coincidence into
+/// a link nor hide a real one.
+#[test]
+fn a_wrong_clock_does_not_link_files() {
+    let odd = ["", "1970-01-01", "2000-01-01", "2001-06-01", "2025-05-01", "2026-04-20", "2026-06-20", "2099-01-01"];
+    let mut dice = numbers(0x9e37_79b9_7f4a_7c15);
+    for odd in odd {
+        // One line, or a whole boot with errors of its own.
+        for lines in [1, 80] {
+            let boot = |i: usize| {
+                let level = if i % 4 == 3 { "ERROR" } else { "INFO" };
+                let line = |i: usize| format!("{odd} 00:00:{:02} {level} boot\n", i % 60);
+                if odd.is_empty() {
+                    String::new()
+                } else {
+                    line(i)
+                }
+            };
+            let boot: String = (0..lines).map(boot).collect();
+            let mut wrong = 0;
+            for round in 0..12 {
+                let mut files: Vec<_> = (0..6)
+                    .map(|i| {
+                        let errors: Vec<_> = (0..5).map(|_| (dice(1437), 20)).collect();
+                        (format!("{i}.log"), boot.clone() + &days_with(1, 2, &errors))
+                    })
+                    .collect();
+                wrong += usize::from(later(&report(&files)));
+                if round == 0 {
+                    files.iter_mut().for_each(|f| f.1 += &days_with(1, 1440, &[(700, 60)]));
+                    let r = report(&files);
+                    let found = r.incidents.iter().any(|i| i.certain && i.members.len() == 6);
+                    assert!(found, "{odd} {lines} {:?}", r.incidents);
+                    assert!(r.files.iter().all(|f| !f.no_year), "{odd} {lines}");
+                }
+            }
+            assert!(wrong <= 1, "{odd} {lines}: {wrong}");
+            let steady: Vec<_> = (0..1440).map(|m| (m, 3 + m % 4)).collect();
+            let files: Vec<_> =
+                (0..6).map(|i| (format!("{i}.log"), boot.clone() + &days_with(1, 2, &steady))).collect();
+            assert!(!later(&report(&files)), "steady {odd} {lines}");
+        }
+    }
+}
+
+/// Whether files are said to fail together in the time of the log itself, and not while they booted.
+fn later(r: &Report) -> bool {
+    let day = 1_777_593_600_000..1_777_593_600_000 + 86_400_000;
+    r.incidents.iter().any(|i| i.certain && day.contains(&i.start))
+}
+
+/// A service that crashes and starts again often begins a new file.
+#[test]
+fn a_gap_between_two_files_is_named() {
+    let lines = |from: usize, to: usize| -> String {
+        let at = |s: usize| format!("2026-05-01 {:02}:{:02}:{:02} INFO ok\n", s / 3600, s / 60 % 60, s % 60);
+        (from * 60..to * 60).step_by(5).map(at).collect()
+    };
+    let mut files = vec![("app.log.1".to_string(), lines(0, 600)), ("app.log".to_string(), lines(720, 1300))];
+    for format in ALL {
+        let out = render(&report(&files), 1000, format);
+        assert!(out.contains("No file has a time from 2026-05-01 09:59:55 to ") && out.contains("app.log.1"), "{out}");
+    }
+    files.push(("other.log".to_string(), lines(0, 1300)));
+    let out = render(&report(&files), 1000, Format::Text);
+    assert!(!out.contains("No file has a time"), "{out}");
+}
+
+/// Files that fail more often than is remembered are still compared by their worst moments, and the report says so.
+#[test]
+fn files_that_fail_all_the_time_are_not_forgotten() {
+    for step in [7, 9] {
+        let mut dice = numbers(88);
+        let files: Vec<_> = (0..6)
+            .map(|i| {
+                let mut errors: Vec<_> = (0..4320).step_by(step).map(|m| (m + dice(3), 12)).collect();
+                errors.push((701, 300));
+                (format!("{i}.log"), days_with(3, 2, &errors))
+            })
+            .collect();
+        let r = report(&files);
+        let outage = r.incidents.iter().find(|i| i.times == 1 && i.members.iter().all(|m| m.errors >= 300));
+        assert!(outage.is_some_and(|i| i.members.len() == 6), "{step} {:?}", r.incidents);
+        let out = render(&r, 8000, Format::Text);
+        assert_eq!(out.contains("some errors of 6 files that fail all the time"), step == 7, "{out}");
+    }
+}

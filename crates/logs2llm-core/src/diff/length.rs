@@ -65,8 +65,8 @@ impl Length {
         let after = |bucket: i64| untimed.get(&bucket).map_or(0, |b| b.1);
         let mut all: Vec<(i64, u64)> = untimed.iter().map(|(at, n)| (*at, n.0)).collect();
         let total: u64 = all.iter().map(|b| b.1).sum();
+        let mut cover = Cover { silent: silent(&all, self.width), ..Cover::default() };
         let mut spare = if total >= 20 { (total / 100).max(1) } else { 0 };
-        let mut cover = Cover::default();
         // From the end and from the start, as either can hide the other.
         for turn in 0..4 {
             let (cut, n) = far_tail(&all, spare);
@@ -97,8 +97,25 @@ impl Length {
     }
 }
 
+/// Times of at least an hour without an event that are longer than all the rest of the log.
+/// `all` counts events by steps of `width`.
+pub(crate) fn silent(all: &[(i64, u64)], width: i64) -> Vec<(i64, i64)> {
+    let mut gaps: Vec<(i64, i64)> = all.windows(2).map(|w| (w[0].0 + 1, w[1].0)).collect();
+    gaps.sort_unstable_by_key(|g| std::cmp::Reverse(g.1 - g.0));
+    let mut rest = all.first().zip(all.last()).map_or(0, |(a, b)| b.0 - a.0 + 1);
+    let mut out = Vec::new();
+    for (from, to) in gaps {
+        rest -= to - from;
+        if to - from <= rest || (to - from).saturating_mul(width) < 3_600_000 {
+            break;
+        }
+        out.push((from.saturating_mul(width), to.saturating_mul(width)));
+    }
+    out
+}
+
 /// What the times of a log say about it, in milliseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Cover {
     /// From the first event to the last, without those that are far from the rest.
     pub length: i64,
@@ -114,6 +131,8 @@ pub struct Cover {
     /// Events without a known time in each of these pauses.
     pub untimed: [u64; 4],
     pub events: u64,
+    /// Times without an event that are longer than all the rest.
+    pub silent: Vec<(i64, i64)>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

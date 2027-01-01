@@ -150,11 +150,29 @@ pub fn open_found(path: &Path) -> io::Result<File> {
     if !before.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
-    let file = File::open(path)?;
+    let file = open(path)?;
     if !same(&before, &file.metadata()?) {
         return Err(io::Error::other("replaced while it was opened"));
     }
     Ok(file)
+}
+
+/// A pipe that took the place of the file must not make this wait for a writer.
+#[cfg(unix)]
+fn open(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NONBLOCK, which the standard library does not name. Regular files ignore it.
+    let nonblock = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64" | "x86" | "aarch64" | "arm" | "riscv64" | "powerpc64" | "s390x") => 0o4000,
+        ("macos" | "ios" | "freebsd" | "netbsd" | "openbsd" | "dragonfly", _) => 0x4,
+        _ => 0,
+    };
+    fs::OpenOptions::new().read(true).custom_flags(nonblock).open(path)
+}
+
+#[cfg(not(unix))]
+fn open(path: &Path) -> io::Result<File> {
+    File::open(path)
 }
 
 #[cfg(unix)]
@@ -269,5 +287,19 @@ mod tests {
         assert_eq!(named(&["x/api/app.log", "x/web/app.log", "x/z.log"]), ["api/app.log", "web/app.log", "z.log"]);
         assert_eq!(named(&["a.log", "x/a.log"]), ["a.log", "x/a.log"]);
         assert_eq!(named(&["a.log", "a.log"]), ["a.log", "a.log"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_pipe_does_not_make_it_wait() {
+        let path = std::env::temp_dir().join(format!("logs2llm-pipe-{}", std::process::id()));
+        let made = std::process::Command::new("mkfifo").arg(&path).status().is_ok_and(|s| s.success());
+        assert!(made);
+        let (done, wait) = std::sync::mpsc::channel();
+        let copy = path.clone();
+        std::thread::spawn(move || done.send(open(&copy).is_ok()));
+        let opened = wait.recv_timeout(std::time::Duration::from_secs(10));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(opened, Ok(true));
     }
 }

@@ -106,8 +106,11 @@ Name the test in the rule. Each rule below came from a real bug.
 24. **"At the same time" is a claim that needs a chance test.** Busy hours, steady errors and two unrelated schedules also
     coincide. Each way to call a moment `certain` needs a test with unrelated inputs that must not pass, and a real repetition
     that must. Tests: `files::tests::unrelated_repetition_is_not_linked`, `a_pair_that_always_fails_together_is_no_chance`,
-    `a_common_failure_is_found_and_lone_ones_are_not`.
-25. **Several inputs are not one long log.** The time between two files is no pause, a large file must not hide a small one, and
+    `a_common_failure_is_found_and_lone_ones_are_not`. How rare something is depends on how long the log is, and one line with a
+    wrong clock makes it years long: use `FileStats::measure`, never the first and last time alone. Test:
+    `files.rs::a_wrong_clock_does_not_link_files`.
+25. **Several inputs are not one long log.** The time between two files is no pause of either but is named, a large file must not hide a small one, and
     clocks with and without a zone or a year are not compared. What was left out or not compared is said. Tests:
-    `files.rs::the_time_between_two_files_is_no_pause`, `a_large_file_does_not_hide_a_small_one`,
+    `files.rs::the_time_between_two_files_is_no_pause`, `a_gap_between_two_files_is_named`,
+    `files_that_fail_all_the_time_are_not_forgotten`, `a_large_file_does_not_hide_a_small_one`,
     `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.

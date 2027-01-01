@@ -2,7 +2,7 @@
 //! began to fail at the same time.
 
 use crate::{Level, Zone};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 const MINUTE: i64 = 60_000;
 /// Times without a year are given one before this.
@@ -10,6 +10,8 @@ const YEAR_2001: i64 = 978_307_200_000;
 /// Starts at most this many minutes apart belong together.
 const NEAR: i64 = 3;
 const DAY: i64 = 1440;
+/// Days with events that are remembered for one input.
+const MAX_DAYS: usize = 4096;
 /// Minutes with errors that are remembered, for one input and for all.
 const MAX_MINUTES: usize = 50_000;
 const MAX_ALL_MINUTES: usize = 1_000_000;
@@ -96,8 +98,13 @@ pub(crate) struct FileStats {
     /// Times without and with an offset from UTC.
     pub zones: [u64; 2],
     pub counted: u64,
+    /// Events with a time before 2001.
+    early: u64,
     minutes: Vec<(i32, u32)>,
     partial: bool,
+    days: BTreeSet<i32>,
+    /// Minutes that say how often errors are, without long times in which nothing was logged.
+    active: Option<i64>,
 }
 
 impl FileStats {
@@ -110,8 +117,11 @@ impl FileStats {
             range: (i64::MAX, i64::MIN),
             zones: [0; 2],
             counted: 0,
+            early: 0,
             minutes: Vec::new(),
             partial: false,
+            days: BTreeSet::new(),
+            active: None,
         }
     }
 
@@ -121,6 +131,12 @@ impl FileStats {
         self.events += 1;
         self.unknown += u64::from(level == Level::Unknown);
         if let Some(ts) = ts {
+            self.early += u64::from(ts < YEAR_2001);
+            let day = ts.div_euclid(DAY * MINUTE) as i32;
+            // Almost always the day of the last event.
+            if self.days.last() != Some(&day) && self.days.len() < MAX_DAYS {
+                self.days.insert(day);
+            }
             self.range = (self.range.0.min(ts), self.range.1.max(ts));
         }
         if level < Level::Error {
@@ -144,7 +160,7 @@ impl FileStats {
         }
     }
 
-    fn zone(&self) -> Zone {
+    pub fn zone(&self) -> Zone {
         match self.zones {
             [0, _] => Zone::Utc,
             [_, 0] => Zone::AsWritten,
@@ -152,9 +168,38 @@ impl FileStats {
         }
     }
 
-    /// Syslog and Android write no year.
-    fn no_year(&self) -> bool {
-        self.zones[1] == 0 && self.range.0 < YEAR_2001
+    /// Syslog and Android write no year. A few early times among others are those of a clock that was not set.
+    pub fn no_year(&self) -> bool {
+        let timed: u64 = self.zones.iter().sum();
+        self.zones[1] == 0 && self.range.0 < YEAR_2001 && self.early * 2 > timed
+    }
+
+    /// Takes the times in which nothing happened out of the length. One line with a wrong clock would
+    /// otherwise make a log of a day years long, all errors in it rare, and each coincidence a wonder.
+    /// `silent` are such times of all inputs together, from [`diff::silent`](crate::diff::silent).
+    pub fn measure(&mut self, silent: &[(i64, i64)]) {
+        let (first, last) = self.range;
+        if first > last {
+            return;
+        }
+        let mut gaps: Vec<(i64, i64)> =
+            silent.iter().map(|g| (g.0.max(first), g.1.min(last))).filter(|g| g.0 < g.1).collect();
+        if self.days.len() < MAX_DAYS {
+            // For this input alone only long ones: one that logs nothing but errors is often silent.
+            let days: Vec<(i64, u64)> = self.days.iter().map(|d| (*d as i64, 1)).collect();
+            let long = crate::diff::silent(&days, DAY * MINUTE).into_iter().filter(|g| g.1 - g.0 >= 30 * DAY * MINUTE);
+            gaps.extend(long);
+        }
+        gaps.sort_unstable();
+        let (mut out, mut end) = (0, i64::MIN);
+        for (from, to) in gaps {
+            out += (to - from.max(end)).max(0);
+            end = end.max(to);
+        }
+        if out > 0 {
+            let all = self.span();
+            self.active = Some((all - out / MINUTE).max(all.min(60)));
+        }
     }
 
     /// Whether events of this input lie on both sides.
@@ -166,6 +211,9 @@ impl FileStats {
     fn span(&self) -> i64 {
         if self.range.0 > self.range.1 {
             return 0;
+        }
+        if let Some(active) = self.active {
+            return active;
         }
         self.range.1.div_euclid(MINUTE) - self.range.0.div_euclid(MINUTE) + 1
     }
@@ -180,7 +228,7 @@ impl FileStats {
             zone: self.zone(),
             no_year: self.range.0 <= self.range.1 && self.no_year(),
             worst_minute: self.minutes.iter().rev().max_by_key(|m| m.1).map(|m| (m.0 as i64 * MINUTE, m.1)),
-            partial: self.partial,
+            partial: self.partial || self.errors > 0 && self.episodes(self.usual()).len() > MAX_EPISODES,
             counted: self.counted,
         }
     }
@@ -217,11 +265,14 @@ impl FileStats {
         })
     }
 
-    /// Stretches of minutes with more errors than usual, or `None` when there are too many.
-    fn episodes(&self, usual: f64) -> Option<Vec<Episode>> {
+    /// Stretches of minutes with more errors than usual.
+    fn episodes(&self, usual: f64) -> Vec<Episode> {
         let (usual, span) = (usual.max(0.01), self.span().max(1) as f64);
         let mut out: Vec<Episode> = Vec::new();
-        for &(minute, n) in self.minutes.iter().filter(|m| unusual(usual, m.1, span)) {
+        // Devices begin in 1970 or 2000 until their clock is set. That is no moment to compare.
+        let unset = self.early * 2 <= self.zones.iter().sum();
+        let from = if unset { YEAR_2001 / MINUTE } else { i64::MIN };
+        for &(minute, n) in self.minutes.iter().filter(|m| m.0 as i64 >= from && unusual(usual, m.1, span)) {
             match out.last_mut() {
                 Some(e) if minute as i64 - e.end <= NEAR => {
                     e.end = minute as i64;
@@ -230,7 +281,7 @@ impl FileStats {
                 _ => out.push(Episode { start: minute as i64, end: minute as i64, errors: n as u64 }),
             }
         }
-        (out.len() <= MAX_EPISODES).then_some(out)
+        out
     }
 }
 
@@ -292,16 +343,21 @@ fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], starts: &mut St
     let mut odds: Vec<Vec<f64>> = vec![vec![1.0]; NEAR as usize + 1];
     let usual: Vec<f64> = same.iter().map(|&i| files[i].usual()).collect();
     for (&i, &usual) in same.iter().zip(&usual) {
-        // An input that fails all the time has no moment of its own.
-        let found = files[i].episodes(usual).unwrap_or_default();
+        let mut found = files[i].episodes(usual);
+        let count = found.len();
+        if count > MAX_EPISODES {
+            // It fails all the time, so only its worst moments can have something in common with others.
+            found.sort_by_key(|e| std::cmp::Reverse(e.errors));
+            found.truncate(MAX_EPISODES);
+        }
         for (apart, odds) in odds.iter_mut().enumerate().filter(|_| !found.is_empty()) {
-            let p = ((found.len() * (2 * apart + 1)) as f64 / files[i].span() as f64).min(1.0);
+            let p = ((count * (2 * apart + 1)) as f64 / files[i].span() as f64).min(1.0);
             odds.push(0.0);
             for k in (0..odds.len()).rev() {
                 odds[k] = odds[k] * (1.0 - p) + if k > 0 { odds[k - 1] * p } else { 0.0 };
             }
         }
-        if !found.is_empty() {
+        if count > 0 && count <= MAX_EPISODES {
             starts.insert(i, found.iter().map(|e| e.start).collect());
         }
         episodes.extend(found.into_iter().map(|e| (i, e)));
@@ -309,7 +365,8 @@ fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], starts: &mut St
     episodes.sort_by_key(|(i, e)| (e.start, *i));
     let first = same.iter().map(|&i| files[i].range.0).min().unwrap_or(0);
     let last = same.iter().map(|&i| files[i].range.1).max().unwrap_or(0);
-    let minutes = ((last - first) / MINUTE + 1) as f64;
+    let all: i64 = same.iter().map(|&i| files[i].span()).sum();
+    let minutes = ((last - first) / MINUTE + 1).min(all) as f64;
     // Episodes of one input are further apart than a window is wide, so each counts once.
     let mut end = 0;
     let mut moments: Vec<(usize, usize)> = Vec::new();
@@ -454,6 +511,16 @@ fn repeats(mut all: Vec<Incident>, starts: &Starts, files: &[FileStats]) -> Vec<
                 g.iter_mut().for_each(|i| i.certain = true);
             }
         }
+        // An outage does not become part of a schedule of small failures that it happens to meet.
+        let total = |i: &Incident| i.members.iter().map(|m| m.errors).sum::<u64>();
+        let mut errors: Vec<u64> = g.iter().map(total).collect();
+        errors.sort_unstable();
+        let usual = errors[errors.len() / 2];
+        if g.len() > 3 {
+            let (large, rest) = g.into_iter().partition(|i| total(i) > 5 * usual);
+            g = rest;
+            out.extend::<Vec<_>>(large);
+        }
         if g.len() < 3 {
             out.append(&mut g);
             continue;
@@ -577,9 +644,9 @@ mod tests {
             f.add(Level::Info, Some(0), &mut 0);
             f.add(Level::Info, Some(DAY * MINUTE - 1), &mut 0);
             (0..per_day).for_each(|_| f.add(Level::Error, Some(dice.below(86_400_000) as i64), &mut 0));
-            assert!(f.episodes(f.usual()).unwrap().is_empty(), "{per_day}");
+            assert!(f.episodes(f.usual()).is_empty(), "{per_day}");
             fail(&mut f, 600, 3 * per_day / 1440 + 30, &mut dice);
-            assert_eq!(f.episodes(f.usual()).unwrap().len(), 1, "{per_day}");
+            assert_eq!(f.episodes(f.usual()).len(), 1, "{per_day}");
         }
     }
 
@@ -589,7 +656,7 @@ mod tests {
         f.add(Level::Info, Some(0), &mut 0);
         f.add(Level::Info, Some(60 * MINUTE - 1), &mut 0);
         (25..60).for_each(|m| (0..40).for_each(|_| f.add(Level::Error, Some(m * MINUTE), &mut 0)));
-        let e = f.episodes(f.usual()).unwrap();
+        let e = f.episodes(f.usual());
         assert!(e.len() == 1 && e[0].start == 25 && e[0].end == 59);
     }
 

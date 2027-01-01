@@ -240,6 +240,8 @@ pub struct Report {
     pub files: Vec<FileReport>,
     /// Moments when several inputs began to fail, most telling first.
     pub incidents: Vec<Incident>,
+    /// Long times that none of the inputs covers: begin, end, and the indices of the file before and after.
+    pub between: Vec<(i64, i64, usize, usize)>,
     /// Inputs that ended early, each with the reason.
     pub cut: Vec<(String, String)>,
     /// Inputs that were not read, each with the reason, and the number of further ones.
@@ -844,10 +846,36 @@ impl Analyzer {
         fatal.map(|(s, _)| s.first).min().filter(|&at| at > late)
     }
 
+    /// Long times that no file covers, in order, with the file that ends before and the one that begins after.
+    fn between(&self, cover: &diff::Cover) -> Vec<(i64, i64, usize, usize)> {
+        let far = [cover.before, cover.after].into_iter().filter(|f| cover.is_far(f)).map(|f| (f.at, f.gap));
+        let mut gaps: Vec<_> = cover.own_pauses().0.iter().map(|p| (p.0, p.1)).chain(far).collect();
+        gaps.sort_unstable();
+        let named = gaps.into_iter().filter_map(|(at, gap)| {
+            // The steps in which times are counted can be wide, so look at the middle.
+            let (from, to) = (at + gap / 3, at + gap - gap / 3);
+            let files = || self.files.iter().enumerate().filter(|(_, f)| f.range.0 <= f.range.1);
+            if files().any(|(_, f)| f.spans(from, to)) {
+                return None;
+            }
+            let (a, before) = files().filter(|(_, f)| f.range.1 <= from).max_by_key(|(_, f)| f.range.1)?;
+            let (b, after) = files().filter(|(_, f)| f.range.0 >= to).min_by_key(|(_, f)| f.range.0)?;
+            // Without a year, or in different zones, the distance means nothing.
+            let alike = before.no_year() == after.no_year() && before.zone() == after.zone();
+            alike.then_some((before.range.1, after.range.0, a, b))
+        });
+        named.take(3).collect()
+    }
+
     fn report(mut self, is_diff: bool) -> Report {
         let total = self.events[1];
         let mut cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        let mut between = Vec::new();
         if self.files.len() > 1 && !is_diff {
+            for f in &mut self.files {
+                f.measure(&cover[1].silent);
+            }
+            between = self.between(&cover[1]);
             // The time between two files is no pause of either.
             cover[1].keep(|from, to| self.files.iter().any(|f| f.spans(from, to)));
         }
@@ -1018,6 +1046,7 @@ impl Analyzer {
                 .collect(),
             files,
             incidents,
+            between,
             cut: self.cut,
             unread: self.unread,
             more_unread: self.more_unread,

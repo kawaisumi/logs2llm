@@ -27,6 +27,13 @@ impl Renderer<'_> {
         file_name(&self.report.files[i].name, 60, self.md())
     }
 
+    /// One file of a service may end and the next begin after an outage, or the files have nothing to do with each other.
+    pub fn between(&self, (from, to, before, after): (i64, i64, usize, usize)) -> String {
+        let (a, b) = (self.file(before), self.file(after));
+        let (from, to, gap) = (time::format(from, true), time::format(to, true), duration(to - from));
+        format!("No file has a time from {from} to {to} ({gap}): {a} ends, {b} begins.")
+    }
+
     /// Files with something to tell, those with the most errors first.
     fn rows(&self) -> Vec<usize> {
         let f = &self.report.files;
