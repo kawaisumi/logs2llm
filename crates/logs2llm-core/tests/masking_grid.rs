@@ -323,6 +323,68 @@ fn ordinary_names_keep_their_values() {
     fail_on(lost, STYLES.len() * HARMLESS.len());
 }
 
+/// A name and its value as two members of escaped text, behind what log writers put in front. The escape that follows
+/// the name was once taken for a part of a path.
+#[test]
+fn pairs_in_escaped_text_stay_hidden() {
+    let lists = [
+        "- name: K\n  value: V\n",
+        "- value: V\n  name: K\n",
+        "env:\n  - name: LOG\n    value: debug\n  - name: K\n    value: V\n",
+    ];
+    // In braces or a tag of their own, they are found in any text.
+    let members = [
+        "{\"name\":\"K\",\n\"value\":\"V\"}",
+        "{\"value\":\"V\",\"name\":\"K\"}",
+        "{\"key\":\"K\",\"type\":\"x\",\"value\":\"V\"}",
+        "{'value': 'V', 'name': 'K'}",
+        "<input value=\"V\" name=\"K\">",
+    ];
+    let fronts = ["", "web-1  | ", "2026-03-01T00:00:01Z INFO ", "[pod/api-7d9f/web] ", "got "];
+    let names = [
+        "DB_PASSWORD",
+        "api_token",
+        "new_token",
+        "/app/db_password",
+        "C:\\app\\db_password",
+        "C:\\new_token",
+        "app%2Ftoken",
+        "x509V3TlsKeyStoreP12FilePassword",
+    ];
+    let json = "{\"msg\":\"@\"}";
+    let all_forms = [(json, 1), (json, 2), ("rendered: \"@\"", 1), ("rendered: \"@\"", 2)];
+    let forms = lists.iter().map(|p| (p, &all_forms[..1])).chain(members.iter().map(|p| (p, &all_forms[..])));
+    let line = |pair: &str, name: &str, value: &str, form: (&str, usize)| {
+        let mut text = fill(pair, name, value);
+        for _ in 0..form.1 {
+            let quoted = serde_json::to_string(&text).unwrap();
+            text = quoted[1..quoted.len() - 1].to_string();
+        }
+        form.0.replace('@', &text)
+    };
+    let (mut leaks, mut all) = (Vec::new(), 0);
+    for (pair, forms) in forms {
+        for (name, form) in names.iter().flat_map(|n| forms.iter().map(move |f| (n, f))) {
+            for front in fronts {
+                let value = format!("leak{all}zq");
+                all += 1;
+                let line = front.to_string() + &line(pair, name, &value, *form);
+                if outputs(&format!("{line}\n{front}e\n")).iter().any(|o| o.contains(&value)) {
+                    leaks.push(line);
+                }
+            }
+        }
+    }
+    fail_on(leaks, all);
+    // The names of other things, in the same places.
+    for name in ["region", "/app/region", "C:\\app\\new_region", "app%2Fregion"] {
+        for form in all_forms {
+            let line = line(members[0], name, "eu-west-1", form);
+            assert!(outputs(&format!("web-1  | {line}\n")).iter().all(|o| o.contains("eu-west-1")), "{line}");
+        }
+    }
+}
+
 /// A path, a URL or another value in front of the name. With a long name, all of it can look like one random value.
 #[test]
 fn a_name_at_the_end_of_a_path_keeps_its_value_hidden() {
@@ -862,6 +924,8 @@ fn time_grows_linearly() {
         "/GetOrder1History2ById3ForUser4Password=",
         "a+GetOrder1History2ById3ForUser4Token=\"",
         "GetOrder1History2ById3ForUser4Password.",
+        "{name:\\\\n%a",
+        "name=\\a\\a\\a\\a\\a\\a\\a\\a\\avalue=",
         "key=/GetOrder1History2ById3ForUser4Cookie=\"a",
     ];
     let units: Vec<String> = units.chain(pem).chain(solid.map(String::from)).collect();

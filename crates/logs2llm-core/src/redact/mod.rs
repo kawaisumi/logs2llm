@@ -815,17 +815,26 @@ fn member_names_secret(object: &[u8]) -> bool {
             let rest = &object[at + n..];
             let gap = rest.iter().take(12).take_while(|b| b" \"'`$@\\:=>\n\t".contains(b)).count();
             let path = rest[gap..].iter().take(96).take_while(|&&b| wordy(b) || b"/+%\\:?=&@".contains(&b)).count();
-            // "/app/db_password", "arn:x:parameter/app/token": the last part counts.
-            let name = rest[gap..gap + path].iter().rev().take_while(|&&b| wordy(b)).count();
-            if rest[..gap].iter().any(|b| matches!(b, b':' | b'='))
-                && is_secret_key(&rest[gap + path - name..gap + path])
-            {
+            if rest[..gap].iter().any(|b| matches!(b, b':' | b'=')) && path_names_secret(&rest[gap..gap + path]) {
                 return true;
             }
         }
         at += n + 1;
     }
     false
+}
+
+/// Whether the last part of a path is the name of a secret: `/app/db_password`, `arn:x:parameter/app/token`.
+///
+/// In escaped text, `DB_PASSWORD\n  value` and `DB_PASSWORD\"` look like `C:\app\token`. Both readings count, and so
+/// does the first word alone.
+fn path_names_secret(path: &[u8]) -> bool {
+    let last = |end: usize| {
+        let n = path[..end].iter().rev().take_while(|&&b| wordy(b)).count();
+        is_secret_key(&path[end - n..end])
+    };
+    let first = path.iter().take_while(|&&b| wordy(b)).count();
+    last(path.len()) || last(first) || memchr::memchr3_iter(b'\\', b'%', b'&', path).any(last)
 }
 
 /// Bytes that make up keys and most credentials.

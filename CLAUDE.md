@@ -68,7 +68,9 @@ Name the test in the rule. Each rule below came from a real bug.
     Names include plurals (`API_KEYS`), whose harmless neighbors are counts (`prompt_tokens`).
     Test values need symbols, not only letters and digits: five rounds missed that `&` ended a password.
     A name can stand at the end of a path, and a long one looks like a random value: whatever hides a name must look at what follows.
-    Tests: `masking_grid.rs::every_name_in_every_style`, `a_name_at_the_end_of_a_path_keeps_its_value_hidden`, `every_layout_in_every_report`, `no_piece_of_a_random_password_stays`,
+    A sign that is allowed in a name can also end it: with `\` as a part of paths, `DB_PASSWORD\n` in escaped text was no name any more.
+    When a masking change accepts more, compare the old and the new build on the whole grid, and nothing may show only in the new one.
+    Tests: `masking_grid.rs::every_name_in_every_style`, `a_name_at_the_end_of_a_path_keeps_its_value_hidden`, `pairs_in_escaped_text_stay_hidden`, `every_layout_in_every_report`, `no_piece_of_a_random_password_stays`,
     `ordinary_names_keep_their_values`, `ordinary_lines_stay`, `redact::tests::neighbors_of_a_value_stay`.
 18. **Text joined for the search of a secret may only lose what belongs to the secret.** A line with its own time or level is never
     joined to the one before, and a removal stops at a stack frame or an error (`redact::explains`), whatever was left open above.
