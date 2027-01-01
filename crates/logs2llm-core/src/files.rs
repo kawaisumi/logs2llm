@@ -2,7 +2,7 @@
 //! began to fail at the same time.
 
 use crate::{Level, Zone};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const MINUTE: i64 = 60_000;
 /// Times without a year are given one before this.
@@ -49,6 +49,8 @@ pub struct FileReport {
     /// Index of another input that holds the same errors, as when one log collects all output and a
     /// second one only errors. These errors are counted there and nowhere else.
     pub repeats: Option<usize>,
+    /// It holds the same warnings, too.
+    pub repeats_warnings: bool,
 }
 
 /// How many events of a template came from an input.
@@ -96,6 +98,7 @@ pub(crate) struct FileStats {
     pub name: String,
     pub events: u64,
     pub errors: u64,
+    pub warnings: u64,
     pub unknown: u64,
     pub range: (i64, i64),
     /// Times without and with an offset from UTC.
@@ -103,10 +106,13 @@ pub(crate) struct FileStats {
     pub counted: u64,
     /// Events with a time before 2001.
     early: u64,
-    /// Minute, number of errors, and a hash of them that does not depend on their order.
+    /// Minute, number of errors, and a hash of their texts and seconds that does not depend on the order.
     minutes: Vec<(i32, u32, u32)>,
-    /// Another input with the same errors.
+    /// A sample of the errors and of the warnings.
+    marks: [Marks; 2],
+    /// Another input with the same errors, and whether the warnings are the same, too.
     pub repeats: Option<usize>,
+    pub repeats_warnings: bool,
     partial: bool,
     days: BTreeSet<i32>,
     /// Minutes that say how often errors are, without long times in which nothing was logged.
@@ -119,13 +125,16 @@ impl FileStats {
             name: name.to_string(),
             events: 0,
             errors: 0,
+            warnings: 0,
             unknown: 0,
             range: (i64::MAX, i64::MIN),
             zones: [0; 2],
             counted: 0,
             early: 0,
             minutes: Vec::new(),
+            marks: Default::default(),
             repeats: None,
+            repeats_warnings: false,
             partial: false,
             days: BTreeSet::new(),
             active: None,
@@ -146,17 +155,24 @@ impl FileStats {
             }
             self.range = (self.range.0.min(ts), self.range.1.max(ts));
         }
+        if level < Level::Warn {
+            return;
+        }
+        let mut look = 0;
+        if let Some(ts) = ts {
+            let mix = |x: u64| (x ^ x >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let text = crate::mask::hash_bytes(&head[..head.len().min(256)]);
+            let second = ts.div_euclid(1000);
+            self.marks[usize::from(level == Level::Warn)].add(mix(mix(text.wrapping_add(second as u64))));
+            look = (mix(text.wrapping_add(second.rem_euclid(60) as u64)) >> 32) as u32;
+        }
         if level < Level::Error {
+            self.warnings += 1;
             return;
         }
         self.errors += 1;
         let Some(ts) = ts else { return };
         let minute = ts.div_euclid(MINUTE) as i32;
-        // The second tells two copies of a line from two machines with the same problem. Only the one within
-        // the minute, so that a job that fails every hour looks the same each time and proves nothing.
-        let second = ts.div_euclid(1000).rem_euclid(60) as u64;
-        let hash = crate::mask::hash_bytes(&head[..head.len().min(256)]).wrapping_add(second);
-        let hash = (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
         let at = match self.minutes.last() {
             Some(l) if l.0 == minute => Ok(self.minutes.len() - 1),
             Some(l) if l.0 > minute => self.minutes.binary_search_by_key(&minute, |m| m.0),
@@ -165,11 +181,11 @@ impl FileStats {
         match at {
             Ok(i) => {
                 let m = &mut self.minutes[i];
-                (m.1, m.2) = (m.1.saturating_add(1), m.2.wrapping_add(hash));
+                (m.1, m.2) = (m.1.saturating_add(1), m.2.wrapping_add(look));
             }
             Err(_) if self.minutes.len() >= MAX_MINUTES || *all >= MAX_ALL_MINUTES => self.partial = true,
             Err(i) => {
-                self.minutes.insert(i, (minute, 1, hash));
+                self.minutes.insert(i, (minute, 1, look));
                 *all += 1;
             }
         }
@@ -217,6 +233,21 @@ impl FileStats {
         }
     }
 
+    fn minutes_between(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, u32)> + '_ {
+        let at = self.minutes.partition_point(|m| (m.0 as i64 + 1) * MINUTE <= from);
+        self.minutes[at..].iter().map(|m| (m.0 as i64 * MINUTE, m.1)).take_while(move |m| m.0 < to)
+    }
+
+    /// The minute with the most errors, and their number.
+    pub fn worst_between(&self, from: i64, to: i64) -> Option<(i64, u32)> {
+        self.minutes_between(from, to).max_by_key(|m| m.1)
+    }
+
+    /// The first minute with at least `n` errors.
+    pub fn first_between(&self, from: i64, to: i64, n: u32) -> Option<i64> {
+        self.minutes_between(from, to).find(|m| m.1 >= n).map(|m| m.0)
+    }
+
     /// Whether events of this input lie on both sides.
     pub fn spans(&self, from: i64, to: i64) -> bool {
         self.range.0 <= from && self.range.1 >= to
@@ -246,6 +277,7 @@ impl FileStats {
             partial: self.partial || self.errors > 0 && self.episodes(self.usual()).len() > MAX_EPISODES,
             counted: self.counted,
             repeats: self.repeats,
+            repeats_warnings: self.repeats_warnings,
         }
     }
 
@@ -332,23 +364,69 @@ pub(crate) struct Kind<'a> {
     pub files: &'a [FileCount],
 }
 
-/// Minutes of an input that are looked up in the others.
+/// Events of one input that are remembered to recognize its copies.
+const MAX_MARKS: usize = 2048;
+/// How many of them are looked up in the other inputs.
 const PROBES: usize = 64;
+
+/// A sample of events, each as a hash of its second and its text. All inputs keep those with the
+/// smallest hashes, so an event that is kept for one is kept for its copy, too.
+#[derive(Default)]
+struct Marks {
+    kept: Vec<u64>,
+    /// Hashes from here on were not all kept.
+    limit: Option<u64>,
+}
+
+impl Marks {
+    fn add(&mut self, hash: u64) {
+        if self.limit.is_some_and(|l| hash >= l) {
+            return;
+        }
+        self.kept.push(hash);
+        if self.kept.len() >= 2 * MAX_MARKS {
+            self.sort();
+        }
+    }
+
+    fn sort(&mut self) {
+        self.kept.sort_unstable();
+        self.kept.dedup();
+        if self.kept.len() > MAX_MARKS {
+            self.limit = Some(self.kept[MAX_MARKS]);
+            self.kept.truncate(MAX_MARKS);
+        }
+    }
+
+    /// Whether at least four of five events are in `other`, too. Both are sorted.
+    fn within(&self, other: &Marks) -> bool {
+        let known = self.kept.iter().filter(|m| other.limit.is_none_or(|l| **m < l));
+        let (mut all, mut same) = (0, 0);
+        for m in known {
+            all += 1;
+            same += usize::from(other.kept.binary_search(m).is_ok());
+        }
+        same > 0 && same * 5 >= all * 4
+    }
+}
 
 /// Finds inputs whose errors are all in another input, too, such as `app-error.log` next to `app.log`.
 /// Several inputs that failed alike are no copies: their messages or seconds differ.
 pub(crate) fn find_repeats(files: &mut [FileStats]) {
-    let known = |f: &FileStats| !f.minutes.is_empty() && !f.partial;
-    let mut order: Vec<usize> = (0..files.len()).filter(|&i| known(&files[i])).collect();
+    files.iter_mut().flat_map(|f| &mut f.marks).for_each(Marks::sort);
+    // Without errors, the warnings decide.
+    let part = |f: &FileStats| usize::from(f.errors == 0);
+    let mut order: Vec<usize> =
+        (0..files.len()).filter(|&i| !files[i].marks[part(&files[i])].kept.is_empty()).collect();
     // The input with more in it is the one to keep.
-    order.sort_by_key(|&i| (std::cmp::Reverse(files[i].events), i));
-    let mut holders: HashMap<(i32, u32, u32), Vec<usize>> = HashMap::new();
+    order.sort_by_key(|&i| (std::cmp::Reverse((files[i].errors, files[i].warnings, files[i].events)), i));
+    let probes = |f: &FileStats| f.marks[part(f)].kept.iter().take(PROBES).copied().collect::<Vec<_>>();
+    let mut holders: HashMap<u64, Vec<usize>> = HashMap::new();
     for &i in &order {
-        let m = &files[i].minutes;
-        m.iter().step_by(m.len().div_ceil(PROBES)).for_each(|m| _ = holders.entry(*m).or_default());
+        probes(&files[i]).into_iter().for_each(|m| _ = holders.entry(m).or_default());
     }
     for &i in &order {
-        for m in &files[i].minutes {
+        for m in files[i].marks.iter().flat_map(|m| &m.kept) {
             if let Some(h) = holders.get_mut(m).filter(|h| h.len() < 8) {
                 h.push(i);
             }
@@ -358,38 +436,43 @@ pub(crate) fn find_repeats(files: &mut [FileStats]) {
     let mut kept = vec![false; files.len()];
     for &i in &order {
         kept[i] = true;
-        let m = &files[i].minutes;
-        let mut hits: HashMap<usize, usize> = HashMap::new();
-        for m in m.iter().step_by(m.len().div_ceil(PROBES)) {
-            holders[m].iter().for_each(|&f| *hits.entry(f).or_default() += 1);
+        let mut hits: BTreeMap<usize, usize> = BTreeMap::new();
+        for m in probes(&files[i]) {
+            holders[&m].iter().filter(|f| **f != i && kept[**f]).for_each(|f| *hits.entry(*f).or_default() += 1);
         }
-        let earlier = hits.iter().filter(|(f, _)| **f != i && kept[**f]);
-        let best = earlier.map(|(f, n)| (*n, std::cmp::Reverse(*f))).max();
-        let Some((_, std::cmp::Reverse(other))) = best else { continue };
-        let theirs = &files[other].minutes;
-        let same = |m: &&(i32, u32, u32)| theirs.binary_search_by_key(&m.0, |t| t.0).is_ok_and(|k| theirs[k] == **m);
-        let (mut errors, mut kinds) = (0, BTreeSet::new());
-        for m in m.iter().filter(same) {
-            errors += m.1 as u64;
-            kinds.insert(m.2);
-        }
-        // A few equal minutes are enough when the names say that one holds the output and one the errors.
-        let enough = if siblings(&files[i].name, &files[other].name) { 1 } else { 5 };
-        if kinds.len() >= enough && errors * 10 >= files[i].errors * 8 {
+        let mut best: Vec<(usize, usize)> = hits.into_iter().collect();
+        best.sort_by_key(|x| std::cmp::Reverse(x.1));
+        let (mine, part) = (&files[i].marks, part(&files[i]));
+        // A job that fails every hour, or a backend that is missed every second, looks alike in each minute and on
+        // each machine. That proves nothing, unless the names say that one holds the output and one the errors.
+        let varied = files[i].minutes.iter().map(|m| m.2).collect::<BTreeSet<_>>().len() >= 5;
+        let copied = best.iter().take(4).map(|x| x.0).find_map(|other| {
+            let theirs = &files[other].marks;
+            let same = mine[part].within(&theirs[part]) && (varied || siblings(&files[i].name, &files[other].name));
+            same.then(|| (other, mine[1].within(&theirs[1])))
+        });
+        if let Some((other, warnings)) = copied {
             files[i].repeats = Some(other);
+            files[i].repeats_warnings = warnings;
             kept[i] = false;
         }
     }
 }
 
-/// `api-err.log` and `api-out.log`, `app.error.log` and `app.log`: the same but for the name of a stream.
+/// `api-err.log` and `api-out.log`, `app.error.log` and `app.log`: the same but for one word, which is the
+/// name of a stream. `api-1.log` and `api-2.log` are two machines.
 fn siblings(a: &str, b: &str) -> bool {
     const STREAMS: &[&str] = &["out", "err", "error", "errors", "stdout", "stderr", "output", "combined", "all"];
-    let stem = |s: &str| {
-        let words = s.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase);
-        words.filter(|w| !STREAMS.contains(&&w[..])).collect::<Vec<_>>()
+    let words = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
     };
-    a != b && stem(a) == stem(b)
+    let (a, b) = (words(a), words(b));
+    let before = a.iter().zip(&b).take_while(|x| x.0 == x.1).count();
+    let after = a[before..].iter().rev().zip(b[before..].iter().rev()).take_while(|x| x.0 == x.1).count();
+    let (a, b) = (&a[before..a.len() - after], &b[before..b.len() - after]);
+    let stream = |w: &[String]| matches!(w, [w] if STREAMS.contains(&&w[..]));
+    let word = |w: &[String]| w.is_empty() || matches!(w, [w] if w.chars().all(char::is_alphabetic));
+    stream(a) && word(b) || stream(b) && word(a)
 }
 
 /// Finds the moments when several inputs began to fail, most telling first.

@@ -177,11 +177,14 @@ pub fn plan_with_bulk(
 ) -> Vec<(usize, Detail)> {
     let mut known = HashMap::new();
     let mut cost = |i: usize, d: Detail| *known.entry((i, d)).or_insert_with(|| cost(i, d));
-    let plain = choose(important, noise, budget, first, &[], &mut cost);
+    let plain = choose(important, noise, budget, first, &[], &[], &mut cost);
+    // These keep their line, and the worst problem its details. The bulk takes from the details of the others.
+    let keep: Vec<usize> = plain.iter().map(|x| x.0).filter(|&i| matters(i)).collect();
     for n in (1..=bulk.len()).rev() {
-        let with = choose(important, noise, budget, first, &bulk[..n], &mut cost);
-        let lost = |x: &(usize, Detail)| matters(x.0) && with.binary_search_by_key(&x.0, |w| w.0).is_err();
-        if !plain.iter().any(lost) {
+        let with = choose(important, noise, budget, first, &bulk[..n], &keep, &mut cost);
+        let of = |i: usize| with.binary_search_by_key(&i, |w| w.0).ok().map(|at| with[at].1);
+        let worst = plain.first().is_none_or(|&(i, d)| of(i) >= Some(d.min(Detail::Key)));
+        if worst && keep.iter().all(|&i| of(i).is_some()) && bulk[..n].iter().all(|&i| of(i).is_some()) {
             return with;
         }
     }
@@ -194,6 +197,7 @@ fn choose(
     budget: usize,
     first: &[usize],
     bulk: &[usize],
+    keep: &[usize],
     cost: &mut impl FnMut(usize, Detail) -> usize,
 ) -> Vec<(usize, Detail)> {
     let mut chosen: Vec<Option<(Detail, usize)>> = vec![None; important + noise];
@@ -236,6 +240,9 @@ fn choose(
     let limit = budget.min(used + budget / 3);
     for &i in bulk {
         upgrade(&mut chosen, &mut used, i, &[Detail::Line], limit);
+    }
+    for &i in keep.iter().filter(|_| !bulk.is_empty()) {
+        upgrade(&mut chosen, &mut used, i, &[Detail::Line], budget);
     }
     // 2. Key frames for the worst problems, leaving room for the background.
     let limit = if noise > 0 { budget * 17 / 20 } else { budget };

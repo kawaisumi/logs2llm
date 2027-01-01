@@ -115,8 +115,10 @@ Other files: 24 without errors, 310522 events.
 - **Files.** Events, errors, how much of its errors the report shows, and the worst minute. Each file with errors gets its
   most common error into the report as long as there is room. Files without room are counted.
 - **Copies.** When one file holds all output and another only the errors (`app.log` and `app-error.log`, or `-out.log` and
-  `-err.log` of a process manager), each error counts once: `Errors that are in another file, too, count once. Copies:
-  app-error.log (in app.log).` Files are copies when their errors have the same text at the same seconds, whatever their names.
+  `-err.log` of a process manager), each error and warning counts once: `Errors and warnings that are in another file, too,
+  count once. Copies: app-error.log (in app.log).` Files are copies when at least four of five errors have the same text at the
+  same second in both. If these look alike in every minute, as on two machines that miss the same backend, the names must say
+  it, too. Other messages are not compared and can count twice.
 - **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
   others do. Those are compared only with each other. Of a file that fails all the time, only the worst moments are compared.
 - **What is read.** Subfolders, too. Hidden files, links and binary files are left out, and the report says so. A file that cannot be read is
@@ -149,7 +151,8 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
 - **Background noise last.** Errors that occur at a steady pace all along rank below the ones that began later. What fails
   every few hours is no beginning either.
 - **The bulk.** Messages that make up at least 5% of the log get a line each, whatever their level. So do the most frequent
-  warning and a message that many files have once at about the same time, such as a new version.
+  warning, the most frequent one with a stack trace, and a message that many processes write once at about the same time, such as
+  a new version. Without room, the last line names them.
 - **What is left out.** `This report covers 38% of the events.` stands in the heading when it is less than half and the
   limit is 1000 tokens or more. The last line
   counts the omitted templates and the kinds of errors and warnings among them, and from 2000 tokens on it names the largest.

@@ -2128,7 +2128,7 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
         end += len;
     }
     let run = &run[..n];
-    if n < 18 || !is_mixed(run) {
+    if n < 18 || !run.iter().any(u8::is_ascii_uppercase) || !run.iter().any(u8::is_ascii_lowercase) {
         return None;
     }
     // The rest of a long one.
@@ -2142,8 +2142,30 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
     }
     // In `name=x` the sign is no padding.
     let padded = signs > 0 && base64_sign(&s[to..]).is_none();
-    let short = n < 28 && !(padded && signs < 3 && (n + signs) % 4 == 0);
-    (!short && (padded || !reads_as_words(run))).then_some(if padded { to } else { end })
+    // `/` and `+` in front of it can belong to it.
+    let whole = (0..=signs_before(&s[..i])).any(|k| (k + n + signs) % 4 == 0);
+    let random = match padded && signs < 3 && whole {
+        // Nothing else ends like this, except for a comparison: `someName== other`. One random value in thirty
+        // changes too rarely between digits, capitals and small letters to be told from a name.
+        true => s.get(to) != Some(&b' ') || !reads_as_words(run),
+        false => n >= 28 && is_mixed(run) && (padded || !reads_as_words(run)),
+    };
+    random.then_some(if padded { to } else { end })
+}
+
+/// How many signs other than letters and digits, up to three, base64 may have at the end of `s`.
+fn signs_before(mut s: &[u8]) -> usize {
+    let mut n = 0;
+    while n < 3 {
+        let written = SIGNS.iter().filter(|x| x.1 != b'=').map(|x| x.0);
+        let end = |t: &&[u8]| s.len() >= t.len() && s[s.len() - t.len()..].eq_ignore_ascii_case(t);
+        match written.chain([&b"/"[..], b"+"]).find(end) {
+            Some(t) => s = &s[..s.len() - t.len()],
+            None => break,
+        }
+        n += 1;
+    }
+    n
 }
 
 /// Signs of base64 as JSON and URLs write them. A URL inside a URL is encoded twice.
@@ -2179,9 +2201,7 @@ fn is_mixed(run: &[u8]) -> bool {
     let mut count = [0usize; 4];
     run.iter().for_each(|&b| count[class(b)] += 1);
     let changes = run.windows(2).filter(|w| class(w[0]) != class(w[1])).count();
-    let long = run.len() >= 28;
-    let least = if long { 4 } else { 2 };
-    (!long || count[0] >= 1) && count[1] >= least && count[2] >= least && changes * 3 >= run.len()
+    count[0] >= 1 && count[1] >= 4 && count[2] >= 4 && changes * 3 >= run.len()
 }
 
 const SHORT_WORDS: &[&[u8]] = &[b"By", b"Of", b"Or", b"In", b"At", b"To", b"On", b"Is", b"Id", b"No"];

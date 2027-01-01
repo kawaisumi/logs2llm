@@ -663,6 +663,21 @@ fn random_values_without_a_secret_name() {
     // About 1% of random text has few digits or capitals and looks like a name.
     assert!(leaks.len() * 50 < all, "{} of {all}\n{}", leaks.len(), leaks[..leaks.len().min(20)].join("\n"));
 
+    // What is padded does not need the look of a random value: of 16 bytes, many have few changes between kinds of signs.
+    let mut leaks = Vec::new();
+    for _ in 0..4000 {
+        let value: String = (0..22).map(|_| set[dice(64)] as char).collect::<String>() + "==";
+        for place in ["{\"n\":1,\"param\":\"V\"}", "{\\\"param\\\":\\\"V\\\"}", "param=V", "?a=1&param=V&b"] {
+            let text = place.replace('V', &value);
+            let clean = logs2llm_core::redact::redact(text.as_bytes()).into_owned();
+            if value.as_bytes().windows(8).any(|w| clean.windows(8).any(|c| c == w)) {
+                leaks.push(text);
+            }
+        }
+    }
+    assert!(leaks.len() < 8, "{} of 16000\n{}", leaks.len(), leaks[..leaks.len().min(20)].join("\n"));
+    assert!(logs2llm_core::redact::redact(b"{\"data\":\"WDKPTQavRhzMNBxkqvwtrs==\"}").ends_with(b"REDACTED>\"}"));
+
     let hex = "0123456789abcdef0123456789abcdef";
     let values =
         [hex.to_string(), hex.to_uppercase(), hex.repeat(2), hex[6..14].repeat(5), "aB3dE5fG7hJ9kL1m".to_string()];

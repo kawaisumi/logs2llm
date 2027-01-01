@@ -608,3 +608,78 @@ fn changes_and_warnings_are_named_among_rare_messages() {
     let text = render(&report(&all), 500, Format::Text);
     assert!(text.contains("revert booking") || text.contains("kinds of WARN"), "{text}");
 }
+
+/// A third file with a part of the errors, one kind at the same second of every minute, and with the same warnings.
+#[test]
+fn a_copy_can_hold_one_steady_kind_of_error() {
+    use logs2llm_core::Level;
+    let line = |s: usize, l: &str, t: &str| (s, format!("{}Z {l} {t}\n", at(s)));
+    let steady: Vec<_> = (0..1440).map(|m| line(m * 60 + 7, "ERROR", "save failed")).collect();
+    let warnings: Vec<_> = (0..900).map(|i| line(i * 89 % 86_000, "WARN", &format!("slow query {i}"))).collect();
+    let others: Vec<_> = (0..700).map(|i| line(i * 101, "ERROR", &format!("order {} refused", i * 31))).collect();
+    let file = |name: &str, parts: &[&[(usize, String)]]| (name.to_string(), join(parts.concat()));
+    let files = |second: &str| {
+        let (a, w, o) = (&steady[..], &warnings[..], &others[..]);
+        [
+            file("shop-err.log", &[a, w, o]),
+            file(second, &[a, w]),
+            file("shop-out.log", &[&service("shop", "Z"), a, w, o]),
+        ]
+    };
+    let r = report(&files("shop-elk.log"));
+    assert_eq!((level(&r, Level::Error), level(&r, Level::Warn)), (2140, 900), "{:?}", r.files);
+    assert_eq!(r.levels.iter().map(|l| l.1).sum::<u64>(), r.events);
+    let text = render(&r, 2000, Format::Text);
+    let note =
+        "Errors and warnings that are in another file, too, count once. Copies: shop-err.log (in shop-out.log), \
+                shop-elk.log (in shop-out.log).";
+    assert!(text.contains(note), "{text}");
+
+    // Nothing but the same job on two machines: no name says that one is a copy.
+    for names in [["shop-1.log", "shop-2.log"], ["shop-a1.log", "shop-b7.log"], ["shop.log", "mail.log"]] {
+        let r = report(&names.map(|n| file(n, &[&steady])));
+        assert_eq!(level(&r, Level::Error), 2880, "{names:?}");
+    }
+    // The same errors, but warnings of its own.
+    let own: Vec<_> = (0..50).map(|i| line(i * 997, "WARN", &format!("queue {i} is full"))).collect();
+    let r = report(&[file("shop-err.log", &[&steady, &warnings]), file("shop-elk.log", &[&steady, &own])]);
+    assert_eq!((level(&r, Level::Error), level(&r, Level::Warn)), (1440, 950));
+}
+
+/// All processes of a service write to one file. Two errors in the morning, the others in the afternoon.
+#[test]
+fn a_new_version_is_named_when_processes_share_a_file() {
+    use logs2llm_core::Level;
+    let word = |i: usize| -> String { (0..7).map(|k| (b'a' + ((i * 7919) >> k) as u8 % 26) as char).collect() };
+    let line = |s: usize, p: usize, text: &str| {
+        (s, format!("Wed Mar 04 {:02}:{:02}:{:02} 2026 [{}]:{text}\n", s / 3600, s / 60 % 60, s % 60, 8001 + p))
+    };
+    let mut log: Vec<(usize, String)> = Vec::new();
+    log.extend((0..20_000).map(|i| line(i * 4, i % 11, &format!("[INFO] session {} opened", i * 7919))));
+    log.extend((0..400).map(|i| line(i * 7919 % 86_000, i % 11, &format!("[INFO] {} {}", word(i), word(i + 700)))));
+    log.extend((0..11).map(|p| line(p, p, "[INFO] database version:12_1 ready")));
+    log.extend((0..11).map(|p| line(47_000 + p * 3, p, "[INFO] now at version:V1_2")));
+    // Three kinds of warnings that are more frequent than the one with a trace.
+    for (k, text) in ["slow reply", "queue is long", "cache is cold"].iter().enumerate() {
+        log.extend((0..3000).map(|i| line(i * 28 + k, i % 11, &format!("[WARN] {text} {}", i * 31))));
+    }
+    let trace = "stack traceback:\n\t./service/wallet.lua:120: in function 'revert'";
+    log.extend((0..258).map(|i| line(i * 333, i % 11, &format!("[WARN] revert booking {}\n{trace}", i * 7919))));
+    log.extend([24_231, 24_240].map(|s| line(s, 3, "[ERROR] no reply from the ledger")));
+    log.extend((0..44).map(|i| line(48_720 + i * 187, i % 11, "[ERROR] no reply from the ledger")));
+    let files = [("sessions.log".to_string(), join(log)), ("other.log".to_string(), join(service("other", "")))];
+    for files in [&files[..1], &files] {
+        let r = report(files);
+        assert_eq!((level(&r, Level::Error), level(&r, Level::Warn)), (46, 9258));
+        let minute = (r.onset.unwrap() / 1000 - 1_772_582_400) / 60;
+        assert_eq!(minute, 48_720 / 60, "{}", render(&r, 2000, Format::Text));
+        for max in [2000, 4000, 16_000] {
+            for format in ALL {
+                let text = render(&r, max, format);
+                for needed in ["now at version", "revert booking"] {
+                    assert!(text.contains(needed), "{needed} at {max}\n{text}");
+                }
+            }
+        }
+    }
+}

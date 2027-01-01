@@ -811,6 +811,15 @@ impl Analyzer {
             && busy * 2 >= hist.len().min(count as usize)
     }
 
+    /// The first minute of a bucket with a good part of its errors. Buckets can be half an hour wide.
+    fn first_errors(&self, bucket: usize) -> i64 {
+        let from = self.scale.origin + bucket as i64 * self.scale.width;
+        let minutes = || self.files.iter().filter_map(|f| f.worst_between(from, from + self.scale.width));
+        let most = minutes().map(|m| m.1).max().unwrap_or(0);
+        let near = self.files.iter().filter_map(|f| f.first_between(from, from + self.scale.width, most.div_ceil(4)));
+        near.min().unwrap_or(from).max(from)
+    }
+
     /// Finds the moment when errors started or jumped, apart from background noise.
     /// `common` is the largest failure that several inputs have in common: its start and its errors.
     fn onset(&self, active: usize, background: &[bool], common: Option<(i64, u64)>) -> Option<i64> {
@@ -824,11 +833,26 @@ impl Analyzer {
         // A kind of error that is common, but only from some point on.
         let late = self.range.0 + 2 * self.scale.width;
         let total: u64 = errors().map(|(s, _)| s.count[1]).sum();
+        // One or two errors hours before all others are not when it began.
+        let start = |s: &Stats, hist: &Hist| {
+            let (mut early, mut last) = (0u64, None);
+            for (i, &n) in hist.iter().enumerate().take(active).filter(|x| *x.1 > 0) {
+                let apart = last.is_some_and(|l| i - l > 3);
+                if early * 10 > s.count[1] {
+                    break;
+                }
+                if apart {
+                    return self.first_errors(i).max(s.first);
+                }
+                (early, last) = (early + n as u64, Some(i));
+            }
+            s.first
+        };
         let begin = errors()
             .filter(|(s, _)| s.count[1] >= 5 && s.count[1] * 5 >= total)
             .filter(|(s, _)| s.first > late && s.first <= s.last)
             .max_by_key(|(s, _)| s.count[1])
-            .map(|(s, _)| (s.first, s.count[1]));
+            .map(|(s, hist)| (start(s, hist), s.count[1]));
         // What failed everywhere at once says more than an error that is merely new, unless it began then, too.
         let common = common.filter(|c| c.0 > self.range.0 + 60_000);
         if let Some((first, n)) = begin {
@@ -855,7 +879,7 @@ impl Analyzer {
             return Some(c.0);
         }
         if let Some((i, _)) = jump {
-            return Some((self.scale.origin + i as i64 * self.scale.width).max(first));
+            return Some(self.first_errors(i).max(first));
         }
         // A single fatal event is a moment, too.
         let fatal =
@@ -884,16 +908,17 @@ impl Analyzer {
         named.take(3).collect()
     }
 
-    /// Takes errors that another input holds, too, out of all counts. Returns the share of each template that is left.
+    /// Takes errors and warnings that another input holds, too, out of all counts. Returns the share of each template that is left.
     fn drop_repeats(&mut self) -> Vec<f64> {
         files::find_repeats(&mut self.files);
-        let repeats: Vec<Option<usize>> = self.files.iter().map(|f| f.repeats).collect();
+        let repeats: Vec<_> = self.files.iter().map(|f| (f.repeats, f.repeats_warnings)).collect();
         let mut left = vec![1.0; self.stats.len()];
-        if repeats.iter().all(Option::is_none) {
+        if repeats.iter().all(|r| r.0.is_none()) {
             return left;
         }
         for (id, (s, t)) in self.stats.iter_mut().zip(&self.drain.templates).enumerate() {
-            if t.level < Level::Error {
+            let error = t.level >= Level::Error;
+            if t.level < Level::Warn {
                 continue;
             }
             let all = s.files.clone();
@@ -901,7 +926,8 @@ impl Analyzer {
             let mut twice = 0;
             for f in &mut s.files {
                 // An error that only the copy has still counts.
-                let same = repeats[f.0 as usize].map_or(0, |other| f.1.min(count(other)));
+                let (of, warnings) = repeats[f.0 as usize];
+                let same = of.filter(|_| error || warnings).map_or(0, |other| f.1.min(count(other)));
                 f.1 -= same;
                 twice += same;
             }
@@ -923,7 +949,7 @@ impl Analyzer {
                 *n -= gone;
                 kept = now;
                 self.all[b] = self.all[b].saturating_sub(gone);
-                self.errors[b] = self.errors[b].saturating_sub(gone);
+                self.errors[b] = self.errors[b].saturating_sub(if error { gone } else { 0 });
             }
         }
         left

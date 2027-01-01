@@ -129,6 +129,7 @@ struct LeftOut<'a> {
     /// The percentage of the events that the report tells about, when it is not all of them.
     covered: Option<f64>,
     largest: Vec<&'a TemplateReport>,
+    notable: Vec<&'a TemplateReport>,
 }
 
 struct Renderer<'a> {
@@ -193,22 +194,48 @@ impl Renderer<'_> {
         if r.is_diff {
             return bulk;
         }
-        // Rare INFO messages can rank above a warning that was there all day, which is no reason to keep it from the reader.
-        let t = |i: &usize| &r.templates[order[*i]];
-        let warning = (0..order.len()).filter(|i| t(i).level == Level::Warn && !t(i).overflow).max_by_key(count);
-        // What many processes report once at the same time is a deployment, a restart or a new setting.
-        let once = |i: &usize| {
-            let (t, short) = (t(i), |(a, b)| b - a <= 600_000);
-            let few = t.files.len() > 2 && t.count <= 2 * t.files.len() as u64;
-            t.level < Level::Warn && few && t.first_seen.zip(t.last_seen).is_some_and(short)
-        };
-        let change = (0..order.len()).filter(once).max_by_key(|i| (is_change(&t(i).template), t(i).files.len()));
-        for i in [warning, change].into_iter().flatten() {
+        let all: Vec<&TemplateReport> = order.iter().map(|&i| &r.templates[i]).collect();
+        for i in self.notable(&all) {
             if !bulk.contains(&i) {
                 bulk.push(i);
             }
         }
         bulk
+    }
+
+    /// Positions of messages that a reader should know of although they rank low: the most frequent warning, the
+    /// most frequent one with a stack trace, and what looks like a new version or setting.
+    fn notable(&self, all: &[&TemplateReport]) -> Vec<usize> {
+        // Rare INFO messages can rank above a warning that was there all day.
+        let warning = |i: &usize| all[*i].level == Level::Warn && !all[*i].overflow && all[*i].count >= 10;
+        let common = |traced: bool| {
+            let of = (0..all.len()).filter(warning).filter(|i| !traced || !all[*i].stack.is_empty());
+            of.max_by_key(|i| (all[*i].count, std::cmp::Reverse(*i)))
+        };
+        // Once in each of many processes at about the same time. They can share a file.
+        let begin = self.report.time_range.map_or(0, |t| t.0 + 60_000);
+        let once = |i: &usize| {
+            let (t, short) = (all[*i], |(a, b)| b - a <= 600_000);
+            let change = is_change(&t.template);
+            let few = match t.files.len() as u64 {
+                n if n > 2 => t.count <= 2 * n,
+                _ => change && t.count <= 50,
+            };
+            t.level < Level::Warn && few && t.first_seen.zip(t.last_seen).is_some_and(short)
+        };
+        // Most programs name their version when a log begins.
+        let telling = |i: &usize| {
+            let t = all[*i];
+            (is_change(&t.template), t.first_seen.is_some_and(|a| a > begin), t.count, std::cmp::Reverse(*i))
+        };
+        let change = (0..all.len()).filter(once).max_by_key(telling);
+        let mut out: Vec<usize> = Vec::new();
+        for i in [common(true), common(false), change].into_iter().flatten() {
+            if !out.contains(&i) {
+                out.push(i);
+            }
+        }
+        out
     }
 
     fn useful(&self, i: usize, detail: Detail, excerpt: &[&ExcerptLine]) -> Detail {
@@ -288,12 +315,15 @@ impl Renderer<'_> {
                 let _ = write!(s, ", {n} kinds of {}", level.label());
             }
             s.push_str(") did not fit the token budget.");
-            if !left_out.largest.is_empty() {
-                let each = left_out.largest.iter().map(|t| {
+            for (title, all) in [("The largest", &left_out.largest), ("Also left out", &left_out.notable)] {
+                if all.is_empty() {
+                    continue;
+                }
+                let each = all.iter().map(|t| {
                     let text = clip(&t.template.replace(['\n', '\t'], " "), 80);
                     format!("{} x{} {}", t.level.label(), t.count, code(&text, md))
                 });
-                let _ = write!(s, " The largest: {}", each.collect::<Vec<_>>().join("; "));
+                let _ = write!(s, " {title}: {}.", each.collect::<Vec<_>>().join("; "));
             }
             s.push('\n');
         }
@@ -322,20 +352,21 @@ impl Renderer<'_> {
         let covered = (!r.is_diff && total > 0 && events + nameless > 0)
             .then(|| (total - events - nameless) as f64 * 100.0 / total as f64);
         let templates = all.len();
+        let every: Vec<&TemplateReport> = r.templates.iter().collect();
+        let quiet = r.is_diff || self.options.max_tokens < 2000;
+        let mut notable = if quiet { Vec::new() } else { self.notable(&every) };
+        notable.retain(|&i| hidden[i]);
+        let notable: Vec<&TemplateReport> = notable.into_iter().map(|i| every[i]).collect();
         all.retain(|t| {
-            !r.is_diff
-                && self.options.max_tokens >= 2000
-                && (t.count >= 10 && t.count * 200 >= total || t.level >= Level::Warn && t.count >= 100)
+            !quiet && (t.count >= 10 && t.count * 200 >= total || t.level >= Level::Error && t.count >= 100)
         });
+        all.retain(|t| !notable.iter().any(|n| n.id == t.id));
         all.sort_by_key(|t| std::cmp::Reverse(t.count));
-        // Of routine messages the log has more, so two places are for warnings and errors.
-        let (mut severe, mut routine): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| t.level >= Level::Warn);
-        severe.sort_by_key(|t| t.level < Level::Error);
-        routine.truncate(2);
-        severe.truncate(4 - routine.len());
-        severe.extend(routine);
-        let all = severe;
-        LeftOut { templates, events, errors, covered, largest: all }
+        // Of routine messages the log has more, so two places are for errors.
+        let (mut largest, routine): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| t.level >= Level::Error);
+        largest.truncate(2);
+        largest.extend(routine.into_iter().take(2));
+        LeftOut { templates, events, errors, covered, largest, notable }
     }
 
     fn heading(&self, md: bool, coverage: Option<&str>) -> String {
@@ -774,15 +805,13 @@ impl Renderer<'_> {
                 left_out.errors.iter().map(|(l, n)| (l.label().to_lowercase(), json!(n))).collect();
             m.insert("omitted_kinds".into(), Value::Object(kinds));
         }
-        if !left_out.largest.is_empty() {
-            let each: Vec<Value> = left_out
-                .largest
-                .iter()
-                .map(|t| {
-                    json!({"level": t.level.label().to_lowercase(), "count": t.count, "template": clip(&t.template, 80)})
-                })
-                .collect();
-            m.insert("largest_omitted".into(), json!(each));
+        for (name, all) in [("largest_omitted", &left_out.largest), ("notable_omitted", &left_out.notable)] {
+            let each = all.iter().map(|t| {
+                json!({"level": t.level.label().to_lowercase(), "count": t.count, "template": clip(&t.template, 80)})
+            });
+            if !all.is_empty() {
+                m.insert(name.into(), json!(each.collect::<Vec<_>>()));
+            }
         }
         self.json_inputs(&mut m, room, hidden);
         // One template per line keeps the output readable and easy to diff.

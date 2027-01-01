@@ -116,13 +116,15 @@ Name the test in the rule. Each rule below came from a real bug.
     `inputs_without_names_are_one_log`, `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.
 26. **One event in two files is one event.** Process managers and loggers write errors to a file of their own and to the one with
     everything. What proves a copy is the text at the same second, in varied moments, not equal counts and not a name: several
-    machines with the same problem are no copies, and an error that only the copy has still counts. Tests:
-    `files.rs::errors_in_two_files_count_once`, `machines_with_the_same_problem_are_no_copies`.
+    machines with the same problem are no copies, and an error that only the copy has still counts. Warnings are copied, too. Tests:
+    `files.rs::errors_in_two_files_count_once`, `machines_with_the_same_problem_are_no_copies`,
+    `a_copy_can_hold_one_steady_kind_of_error`.
 27. **What comes back did not begin.** A burst that is no higher than an earlier one is not the moment when errors began, and a small one
     does not stand for the outage that follows. Test ranking with everything real logs have at once: steady errors, a job that
     fails every few hours, copies, hundreds of rare messages, and then the outage. Each part alone passed while the whole folder
     named the wrong moment. Tests: `files.rs::an_outage_is_not_hidden_by_what_fails_every_day`,
-    `changes_and_warnings_are_named_among_rare_messages`.
+    `changes_and_warnings_are_named_among_rare_messages`, `a_new_version_is_named_when_processes_share_a_file`.
 28. **A random value needs no secret name.** Base64 under any name and hexadecimal under `key` reached a report from real logs. New
     encodings (`\/`, `%2F`, `%252F`) go into `masking_grid.rs::random_values_without_a_secret_name`, the closest harmless text, such as
-    paths of an API, into `redact::tests::useful_text_survives`.
+    paths of an API, into `redact::tests::useful_text_survives`. Measure leaks on thousands of random values, each in an input of its
+    own: 3.5% of short ones got through because of a leading `/`, and a report over all of them shows too few to notice.

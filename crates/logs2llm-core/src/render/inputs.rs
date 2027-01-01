@@ -235,7 +235,11 @@ impl Renderer<'_> {
             all.iter().take(max).map(|&(i, of)| format!("{} (in {})", self.file(i), self.file(of))).collect();
         let more = if all.len() > max { format!(" and {} more", all.len() - max) } else { String::new() };
         let names = names.join(", ");
-        (!all.is_empty()).then(|| format!("Errors that are in another file, too, count once. Copies: {names}{more}."))
+        let what = match all.iter().all(|x| f[x.0].repeats_warnings) {
+            true => "Errors and warnings",
+            false => "Errors",
+        };
+        (!all.is_empty()).then(|| format!("{what} that are in another file, too, count once. Copies: {names}{more}."))
     }
 
     /// What the comparison of the files could not take into account.
