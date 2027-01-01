@@ -323,6 +323,56 @@ fn ordinary_names_keep_their_values() {
     fail_on(lost, STYLES.len() * HARMLESS.len());
 }
 
+/// A path, a URL or another value in front of the name. With a long name, all of it can look like one random value.
+#[test]
+fn a_name_at_the_end_of_a_path_keeps_its_value_hidden() {
+    let fronts = [
+        "/config/",
+        "secret/data/",
+        "https://h/",
+        "https://h/a?b=c/",
+        "env+",
+        "a/b+",
+        "x\\/",
+        "\\/a\\/",
+        "a%2F",
+        "/a%252fB/",
+        "%2Fa%2F",
+        "key=/a/",
+        "key: a/",
+        "%22a/",
+        "param%3D/a/",
+        "/Config2/GetOrder1/",
+        "/aB3-",
+        "/aB3.",
+        "x.y/",
+        "@/",
+        "http%3A%2F%2Fh%2F",
+        "session=a+",
+    ];
+    let long = ["GetOrder1History2ById3ForUser4-password", "GetOrder1History2ById3ForUser4.client_secret"];
+    let (mut leaks, mut all) = (Vec::new(), 0);
+    // A tag holds no path, and a list of two texts names nothing when the first is a path.
+    let tag_or_list = |s: &str| ["<K>", "&lt;K", "[\"", "('", "(K"].iter().any(|t| s.starts_with(t));
+    for style in STYLES.iter().filter(|s| !tag_or_list(s)) {
+        for front in fronts {
+            if front.contains(' ') && style.contains("value") {
+                continue;
+            }
+            for name in NAMES.iter().chain(&long) {
+                let value = format!("leak{all}zq");
+                all += 1;
+                let text = fill(style, &format!("{front}{name}"), &value);
+                let clean = String::from_utf8_lossy(&logs2llm_core::redact::redact(text.as_bytes())).into_owned();
+                if clean.contains(&value) {
+                    leaks.push(format!("{text}  ->  {clean}"));
+                }
+            }
+        }
+    }
+    fail_on(leaks, all);
+}
+
 /// Values as password managers make them, from every printable symbol. All other
 /// tests use letters and digits, and so missed that `&` ended a password.
 #[test]
@@ -809,6 +859,10 @@ fn time_grows_linearly() {
         "/",
         "A%2F",
         "a=Ab",
+        "/GetOrder1History2ById3ForUser4Password=",
+        "a+GetOrder1History2ById3ForUser4Token=\"",
+        "GetOrder1History2ById3ForUser4Password.",
+        "key=/GetOrder1History2ById3ForUser4Cookie=\"a",
     ];
     let units: Vec<String> = units.chain(pem).chain(solid.map(String::from)).collect();
     let named: Vec<String> = named.collect();

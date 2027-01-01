@@ -67,7 +67,8 @@ Name the test in the rule. Each rule below came from a real bug.
     combined with all the others, and its harmless counterpart goes into `HARMLESS` or `ordinary_lines.txt`.
     Names include plurals (`API_KEYS`), whose harmless neighbors are counts (`prompt_tokens`).
     Test values need symbols, not only letters and digits: five rounds missed that `&` ended a password.
-    Tests: `masking_grid.rs::every_name_in_every_style`, `every_layout_in_every_report`, `no_piece_of_a_random_password_stays`,
+    A name can stand at the end of a path, and a long one looks like a random value: whatever hides a name must look at what follows.
+    Tests: `masking_grid.rs::every_name_in_every_style`, `a_name_at_the_end_of_a_path_keeps_its_value_hidden`, `every_layout_in_every_report`, `no_piece_of_a_random_password_stays`,
     `ordinary_names_keep_their_values`, `ordinary_lines_stay`, `redact::tests::neighbors_of_a_value_stay`.
 18. **Text joined for the search of a secret may only lose what belongs to the secret.** A line with its own time or level is never
     joined to the one before, and a removal stops at a stack frame or an error (`redact::explains`), whatever was left open above.

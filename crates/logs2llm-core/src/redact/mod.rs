@@ -814,8 +814,12 @@ fn member_names_secret(object: &[u8]) -> bool {
         if n > 0 && is_name(&object[at..at + n]) {
             let rest = &object[at + n..];
             let gap = rest.iter().take(12).take_while(|b| b" \"'`$@\\:=>\n\t".contains(b)).count();
-            let name = rest[gap..].iter().take(96).take_while(|&&b| wordy(b)).count();
-            if rest[..gap].iter().any(|b| matches!(b, b':' | b'=')) && is_secret_key(&rest[gap..gap + name]) {
+            let path = rest[gap..].iter().take(96).take_while(|&&b| wordy(b) || b"/+%\\:?=&@".contains(&b)).count();
+            // "/app/db_password", "arn:x:parameter/app/token": the last part counts.
+            let name = rest[gap..gap + path].iter().rev().take_while(|&&b| wordy(b)).count();
+            if rest[..gap].iter().any(|b| matches!(b, b':' | b'='))
+                && is_secret_key(&rest[gap + path - name..gap + path])
+            {
                 return true;
             }
         }
@@ -858,7 +862,7 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
             let blob = random_blob(s, i + 3)?;
             // "%22param%22%3A%22x": a long name can look random, too.
             let hit = keyed_value(s, i + 1, runs).map(|(start, end)| name_or_value(s, i + 3, start, end));
-            let (start, end) = hit.unwrap_or((i + 3, blob));
+            let (start, end) = hit.unwrap_or_else(|| (i + 3, path_value(s, i + 3, blob).unwrap_or(blob)));
             return Some((start, end, REDACTED));
         }
         _ => {}
@@ -884,7 +888,36 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
             return Some((i, end, b"<CARD>"));
         }
     }
-    random_blob(s, i).map(|end| (blob_start(s, i, copied), wrapped_end(s, i, end), REDACTED))
+    let blob = random_blob(s, i)?;
+    let end = path_value(s, i, blob).unwrap_or_else(|| wrapped_end(s, i, blob));
+    Some((blob_start(s, i, copied), end, REDACTED))
+}
+
+/// Whether what follows a random value, and was taken for the value of a name, is only what stands between two
+/// members, or a word too short for a password.
+fn no_value(s: &[u8], start: usize, end: usize) -> bool {
+    let next = &s[start..end];
+    next.len() < 6 && s[..start].ends_with(b"== ") && next.iter().all(u8::is_ascii_lowercase)
+        || next.iter().all(|b| b",;)]} \t\"'".contains(b))
+}
+
+/// `/config/name=x`: a path with a long name can look random, and ends before the value. Returns the end of
+/// the value when the last part of what is at `i..end` is the name of a secret.
+fn path_value(s: &[u8], i: usize, end: usize) -> Option<usize> {
+    let (mut at, mut part) = (i, i);
+    while let Some((len, sign)) = base64_sign(&s[at..end]) {
+        at += len;
+        if matches!(sign, b'/' | b'+') {
+            part = at;
+        }
+    }
+    // The name can go on behind it, as in `aB3.password`. Not far, because the search begins again there.
+    let more = s[end..].iter().take(2 * LOOK).take_while(|b| wordy(**b)).count();
+    let name = s[part..end + more].split(|b| !wordy(*b)).next().unwrap_or_default();
+    if name.is_empty() || !is_secret_key(name) {
+        return None;
+    }
+    value_after(s, part, part + name.len(), name).filter(|v| !no_value(s, v.0, v.1)).map(|v| v.1)
 }
 
 /// "...8ePw== ok" can be a value that ends like a name, or a name with its value. What was read is hidden whole:
@@ -894,11 +927,7 @@ fn name_or_value(s: &[u8], i: usize, start: usize, end: usize) -> (usize, usize)
         return (start, end);
     }
     let Some(blob) = random_blob(&s[..start], i).filter(|&e| e + 2 >= start) else { return (start, end) };
-    // Only what stands between two members, or a word too short for a password.
-    let next = &s[start..end];
-    let word = next.len() < 6 && s[..start].ends_with(b"== ") && next.iter().all(u8::is_ascii_lowercase);
-    let none = word || next.iter().all(|b| b",;)]} \t\"'".contains(b));
-    (i, if none { blob } else { end })
+    (i, if no_value(s, start, end) { blob } else { end })
 }
 
 /// Base64 can begin with `+` or `/`, where no word starts. A slash after a space
@@ -1195,12 +1224,9 @@ fn random_value(s: &[u8], key_end: usize, key: &[u8]) -> Option<(usize, usize)> 
     if !random {
         return None;
     }
+    let end = j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count();
     // `<entry key="name">x</entry>`: a long name can look random, too.
-    let name = &rest[..rest.iter().take(LOOK).take_while(|b| wordy(**b)).count()];
-    if let Some((_, end)) = Some(name).filter(|n| is_secret_key(n)).and_then(|n| value_after(s, j, j + n.len(), n)) {
-        return Some((j, end));
-    }
-    Some((j, j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count()))
+    Some((j, path_value(s, j, end).unwrap_or(end)))
 }
 
 /// `"auth":"x"` of Docker, `_auth=x` of npm, `AUTH PLAIN x` of SMTP and

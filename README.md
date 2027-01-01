@@ -119,7 +119,8 @@ Other files: 24 without errors, 310522 events.
   count once. Copies: app-error.log (in app.log).` Files are copies when at least four of five errors have the same text at the
   same second in both. Two machines that miss the same backend look alike, too, so the minutes must also differ from each other
   and agree in the number of errors, or the names must say that one file holds the output and one the errors. Unless the names
-  say so, a file with other messages of its own is no copy. An error that only the copy has still counts. Messages below
+  say so, a file with other messages of its own is no copy. Files that hold almost only the same errors at the same seconds
+  do count as copies, even if they come from two machines; the report names them. An error that only the copy has still counts. Messages below
   warning can count twice.
 - **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
   others do. Those are compared only with each other. Of a file that fails all the time, only the worst moments are compared.
