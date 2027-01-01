@@ -658,7 +658,17 @@ fn a_new_version_is_named_when_processes_share_a_file() {
     log.extend((0..20_000).map(|i| line(i * 4, i % 11, &format!("[INFO] session {} opened", i * 7919))));
     log.extend((0..400).map(|i| line(i * 7919 % 86_000, i % 11, &format!("[INFO] {} {}", word(i), word(i + 700)))));
     log.extend((0..11).map(|p| line(p, p, "[INFO] database version:12_1 ready")));
-    log.extend((0..11).map(|p| line(47_000 + p * 3, p, "[INFO] now at version:V1_2")));
+    log.extend((0..11).map(|p| line(70_000 + p * 3, p, "[INFO] now at version:V1_2")));
+    // What else happens once in each process at that time, and a record of requests with a version in it.
+    for (k, text) in
+        ["[malloc] SetMemoryReleaseRate(10.0) applied", "[INFO] config reloaded", "[INFO] feature flag changed"]
+            .iter()
+            .enumerate()
+    {
+        log.extend((0..11).map(|p| line(69_900 + k * 20 + p, p, text)));
+    }
+    let agent = "{\"method\":\"GET\",\"headers\":{\"accept\":\"*/*\",\"x-app-version\":\"7\",\"user-agent\":\"Mozilla/5.0 (X11)\"}}";
+    log.extend((0..47).map(|i| line(50_000 + i * 11, i % 11, &format!("[DEBUG] {agent}"))));
     // Three kinds of warnings that are more frequent than the one with a trace.
     for (k, text) in ["slow reply", "queue is long", "cache is cold"].iter().enumerate() {
         log.extend((0..3000).map(|i| line(i * 28 + k, i % 11, &format!("[WARN] {text} {}", i * 31))));

@@ -5,7 +5,7 @@ mod inputs;
 use crate::budget::{plan_with_bulk, Detail, HeuristicCounter, TokenCounter};
 use crate::diff::Change;
 use crate::ingest::time;
-use crate::ranker::is_change;
+use crate::ranker::change;
 use crate::slots::show_number;
 use crate::stack::{cause, clip, fold};
 use crate::{ExcerptLine, FieldReport, Level, Report, Shift, TemplateReport, Zone};
@@ -212,25 +212,29 @@ impl Renderer<'_> {
             let of = (0..all.len()).filter(warning).filter(|i| !traced || !all[*i].stack.is_empty());
             of.max_by_key(|i| (all[*i].count, std::cmp::Reverse(*i)))
         };
+        // In the long record of a request, such a word says nothing about the system.
+        let about = |t: &TemplateReport| if t.template.len() > 200 { 0 } else { change(&t.template) };
         // Once in each of many processes at about the same time. They can share a file.
         let begin = self.report.time_range.map_or(0, |t| t.0 + 60_000);
         let once = |i: &usize| {
             let (t, short) = (all[*i], |(a, b)| b - a <= 600_000);
-            let change = is_change(&t.template);
             let few = match t.files.len() as u64 {
                 n if n > 2 => t.count <= 2 * n,
-                _ => change && t.count <= 50,
+                _ => about(t) > 0 && t.count <= 50,
             };
-            t.level < Level::Warn && few && t.first_seen.zip(t.last_seen).is_some_and(short)
+            let routine = matches!(t.level, Level::Info | Level::Unknown);
+            routine && few && t.first_seen.zip(t.last_seen).is_some_and(short)
         };
         // Most programs name their version when a log begins.
         let telling = |i: &usize| {
             let t = all[*i];
-            (is_change(&t.template), t.first_seen.is_some_and(|a| a > begin), t.count, std::cmp::Reverse(*i))
+            (about(t), t.first_seen.is_some_and(|a| a > begin), t.count, std::cmp::Reverse(*i))
         };
-        let change = (0..all.len()).filter(once).max_by_key(telling);
+        let mut changes: Vec<usize> = (0..all.len()).filter(once).collect();
+        changes.sort_by_key(|i| std::cmp::Reverse(telling(i)));
+        changes.truncate(2);
         let mut out: Vec<usize> = Vec::new();
-        for i in [common(true), common(false), change].into_iter().flatten() {
+        for i in [common(true), common(false)].into_iter().flatten().chain(changes) {
             if !out.contains(&i) {
                 out.push(i);
             }

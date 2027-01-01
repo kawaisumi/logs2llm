@@ -124,6 +124,8 @@ Name the test in the rule. Each rule below came from a real bug.
     fails every few hours, copies, hundreds of rare messages, and then the outage. Each part alone passed while the whole folder
     named the wrong moment. Tests: `files.rs::an_outage_is_not_hidden_by_what_fails_every_day`,
     `changes_and_warnings_are_named_among_rare_messages`, `a_new_version_is_named_when_processes_share_a_file`.
+    A word that decides about a place in the report is matched as a whole word: `SetMemoryReleaseRate` took the place of a release.
+    Test: `ranker::tests::changes_are_whole_words`.
 28. **A random value needs no secret name.** Base64 under any name and hexadecimal under `key` reached a report from real logs. New
     encodings (`\/`, `%2F`, `%252F`) go into `masking_grid.rs::random_values_without_a_secret_name`, the closest harmless text, such as
     paths of an API, into `redact::tests::useful_text_survives`. Measure leaks on thousands of random values, each in an input of its
