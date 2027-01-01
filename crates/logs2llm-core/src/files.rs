@@ -112,6 +112,8 @@ pub(crate) struct FileStats {
     warned: Vec<(i32, u32)>,
     /// A sample of the errors, of the warnings and of everything else.
     marks: [Marks; 3],
+    /// The errors again, with all digits of their times.
+    exact: Marks,
     /// Another input with the same errors, and whether the warnings are the same, too.
     pub repeats: Option<usize>,
     pub repeats_warnings: bool,
@@ -136,6 +138,7 @@ impl FileStats {
             minutes: Vec::new(),
             warned: Vec::new(),
             marks: Default::default(),
+            exact: Marks::default(),
             repeats: None,
             repeats_warnings: false,
             partial: false,
@@ -172,6 +175,9 @@ impl FileStats {
         if let Some(ts) = ts {
             let text = text();
             let second = ts.div_euclid(1000);
+            if level >= Level::Error {
+                self.exact.add(mix(mix(text.wrapping_add(ts as u64))));
+            }
             self.marks[usize::from(level == Level::Warn)].add(mix(mix(text.wrapping_add(second as u64))));
             look = (mix(text.wrapping_add(second.rem_euclid(60) as u64)) >> 32) as u32;
         }
@@ -459,7 +465,7 @@ impl Marks {
 /// Finds inputs whose errors are all in another input, too, such as `app-error.log` next to `app.log`.
 /// Several inputs that failed alike are no copies: their messages or seconds differ.
 pub(crate) fn find_repeats(files: &mut [FileStats]) {
-    files.iter_mut().flat_map(|f| &mut f.marks).for_each(Marks::sort);
+    files.iter_mut().flat_map(|f| f.marks.iter_mut().chain([&mut f.exact])).for_each(Marks::sort);
     // Without errors, the warnings decide.
     let part = |f: &FileStats| usize::from(f.errors == 0);
     let mut order: Vec<usize> =
@@ -506,12 +512,22 @@ pub(crate) fn find_repeats(files: &mut [FileStats]) {
 /// every second, looks alike in each minute and on each machine.
 fn is_copy(f: &FileStats, other: &FileStats) -> bool {
     let sparse = !f.minutes.is_empty() && f.errors <= 6 * f.minutes.len() as u64;
-    match siblings(&f.name, &other.name) {
+    let stream = match siblings(&f.name, &other.name) {
         Siblings::Streams => return true,
-        // Without such names, a copy has next to nothing of its own. Two machines each have their usual messages.
-        _ if f.own(other) * 20 > f.events => return false,
-        Siblings::Stream if sparse => return true,
-        _ => {}
+        names => matches!(names, Siblings::Stream),
+    };
+    // Two services that miss the same backend agree in the seconds, but not in all digits.
+    if !f.exact.within(&other.exact) && f.errors > 0 {
+        return false;
+    }
+    // Without such names, a copy has next to nothing of its own. Two machines each have their usual messages.
+    // An error log cannot hold the other messages of its copy, so they prove nothing.
+    let few = |own: u64, all: u64| own * 20 <= all;
+    if !few(f.own(other), f.events) && !(stream && few(other.own(f), other.events)) {
+        return false;
+    }
+    if stream && sparse {
+        return true;
     }
     // Minutes with the same texts at the same seconds, equally often, each in another way.
     let equal = |m: &&(i32, u32, u32)| other.minutes.binary_search(m).is_ok();

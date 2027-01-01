@@ -778,3 +778,30 @@ fn a_burst_that_only_the_copy_has_counts() {
         assert!(r.templates.iter().all(|t| t.files.iter().map(|f| f.count).sum::<u64>() == t.count));
     }
 }
+
+/// A third log takes the errors of the error log and debug messages that no other file has.
+#[test]
+fn a_copy_of_an_error_log_can_have_other_messages() {
+    use logs2llm_core::Level;
+    let line = |ms: usize, l: &str, t: &str| (ms, format!("{}.{:03}Z {l} {t}\n", at(ms / 1000), ms % 1000));
+    let texts: [fn(usize) -> String; 2] = [|i| format!("order {} refused", i * 31), |_| "save failed".into()];
+    for text in texts {
+        let errors: Vec<_> = (0..1100).map(|i| line(i * 78_517, "ERROR", &text(i))).collect();
+        for own in [0, 20, 60, 110, 350, 1500] {
+            let debug = (0..own).map(|i| line(i * 7_919_003 % 86_000_000, "DEBUG", &format!("step {i}")));
+            let elk: Vec<_> = errors[..1000].iter().cloned().chain(debug).collect();
+            let r = report(&[("shop-err.log".into(), join(errors.clone())), ("shop-elk.log".into(), join(elk))]);
+            assert_eq!((level(&r, Level::Error), r.files[1].repeats), (1100, Some(0)), "{own}");
+        }
+    }
+    // Two services that miss the same backend each second, one of which logs nothing but errors.
+    for names in [["err.log", "payments.log"], ["api-err.log", "api-worker.log"], ["pod-1.log", "pod-2.log"]] {
+        let poll = |offset: usize| {
+            (0..600).map(move |i| line(i * 60_000 + i * 7 % 50 * 1000 + offset, "ERROR", "backend is gone"))
+        };
+        let own = (0..800).map(|i| line(i * 100_003, "INFO", &format!("paid {i}")));
+        let files = [join(poll(120).collect()), join(poll(570).chain(own).collect())];
+        let r = report(&[(names[0].into(), files[0].clone()), (names[1].into(), files[1].clone())]);
+        assert_eq!(level(&r, Level::Error), 1200, "{names:?}");
+    }
+}

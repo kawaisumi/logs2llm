@@ -123,10 +123,10 @@ Name the test in the rule. Each rule below came from a real bug.
     everything. What proves a copy is the text at the same second, in varied moments, not equal counts and not a name: several
     machines with the same problem are no copies, and an error that only the copy has still counts, also when its text is in both files at
     other times. Unless the names say output and errors, a copy has next to nothing of its own: two pods each have their usual
-    messages. Warnings are copied, too. Tests:
+    messages. Next to a log of nothing but errors, its other messages prove nothing, and the exact times decide. Warnings are copied, too. Tests:
     `files.rs::errors_in_two_files_count_once`, `machines_with_the_same_problem_are_no_copies`,
     `a_copy_can_hold_one_steady_kind_of_error`, `services_that_miss_the_same_backend_are_no_copies`,
-    `machines_with_messages_of_their_own_are_no_copies`, `a_burst_that_only_the_copy_has_counts`.
+    `a_copy_of_an_error_log_can_have_other_messages`, `machines_with_messages_of_their_own_are_no_copies`, `a_burst_that_only_the_copy_has_counts`.
 27. **What comes back did not begin.** A burst that is no higher than an earlier one is not the moment when errors began, and a small one
     does not stand for the outage that follows. Test ranking with everything real logs have at once: steady errors, a job that
     fails every few hours, copies, hundreds of rare messages, and then the outage. Each part alone passed while the whole folder
