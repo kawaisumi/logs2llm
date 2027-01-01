@@ -114,6 +114,9 @@ Other files: 24 without errors, 310522 events.
   app.log.1 ends, app.log begins.` A single file that falls silent while others go on is not reported.
 - **Files.** Events, errors, how much of its errors the report shows, and the worst minute. Each file with errors gets its
   most common error into the report as long as there is room. Files without room are counted.
+- **Copies.** When one file holds all output and another only the errors (`app.log` and `app-error.log`, or `-out.log` and
+  `-err.log` of a process manager), each error counts once: `Errors that are in another file, too, count once. Copies:
+  app-error.log (in app.log).` Files are copies when their errors have the same text at the same seconds, whatever their names.
 - **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
   others do. Those are compared only with each other. Of a file that fails all the time, only the worst moments are compared.
 - **What is read.** Subfolders, too. Hidden files, links and binary files are left out, and the report says so. A file that cannot be read is
@@ -143,11 +146,13 @@ Exit codes: 0 for success, 2 for bad arguments or unreadable input. `-` stands f
 - **Errors first**, each with its count, first line, time span, one complete example and the folded stack trace.
 - **What happened before.** Rare events right before errors began, and one-off changes such as a deployment or a new
   configuration, are ranked next to the errors, whatever their level.
-- **Background noise last.** Errors that occur at a steady pace all along rank below the ones that began later.
-- **The bulk.** Messages that make up at least 5% of the log get a line each, whatever their level.
+- **Background noise last.** Errors that occur at a steady pace all along rank below the ones that began later. What fails
+  every few hours is no beginning either.
+- **The bulk.** Messages that make up at least 5% of the log get a line each, whatever their level. So do the most frequent
+  warning and a message that many files have once at about the same time, such as a new version.
 - **What is left out.** `This report covers 38% of the events.` stands in the heading when it is less than half and the
   limit is 1000 tokens or more. The last line
-  counts the omitted templates and the kinds of errors among them, and from 2000 tokens on it names the largest.
+  counts the omitted templates and the kinds of errors and warnings among them, and from 2000 tokens on it names the largest.
 - **Pauses** of at least five minutes that nothing else in the log comes close to: `Nothing was logged for 15m2s from ...`.
 - **Where.** `all from pod cart-x2x7k (26% of all events)` appears when one pod, host or upstream stands out.
 - **Values.** A few distinct values are listed with counts. Numbers become a range, with a trend when they grew or fell:

@@ -441,3 +441,170 @@ fn inputs_without_names_are_one_log() {
         }
     }
 }
+
+/// One process that writes its output to one file and its errors to both, as process managers and loggers do.
+fn with_copy(name: &str, out: &str, err: &str, zone: &str, errors: &[(usize, String)]) -> [(String, String); 2] {
+    let mut log = service(name, zone);
+    let errors: Vec<_> = errors.iter().map(|(s, t)| (*s, format!("{}{zone} ERROR {t}\n", at(*s)))).collect();
+    log.extend(errors.iter().cloned());
+    [(format!("{name}{out}"), join(log)), (format!("{name}{err}"), join(errors))]
+}
+
+/// Errors at irregular seconds.
+fn scattered(n: usize, seed: usize, text: impl Fn(usize) -> String) -> Vec<(usize, String)> {
+    (0..n).map(|i| ((i * 7919 + seed * 104_729) % 86_000, text(i))).collect()
+}
+
+fn level(r: &Report, level: logs2llm_core::Level) -> u64 {
+    r.levels.iter().find(|l| l.0 == level).map_or(0, |l| l.1)
+}
+
+#[test]
+fn errors_in_two_files_count_once() {
+    use logs2llm_core::Level;
+    for (out, err) in
+        [("-out.log", "-err.log"), (".log", "-error.log"), ("/combined.log", "/error.log"), ("1.log", "x2.log")]
+    {
+        for zone in ["", "Z"] {
+            let mut files = Vec::new();
+            for (i, name) in ["shop", "wallet"].iter().enumerate() {
+                let mut errors = scattered(300, i, |k| format!("customer {} rejected", k * 31 % 977 + i));
+                errors.extend((0..200).map(|k| (50_000 + k, format!("backend {k} is gone"))));
+                files.extend(with_copy(name, out, err, zone, &errors));
+            }
+            let mut reversed = files.clone();
+            reversed.reverse();
+            for files in [files, reversed] {
+                let r = report(&files);
+                assert_eq!((level(&r, Level::Error), r.events), (1000, 1000 + 2 * 1440), "{out} {err}");
+                assert_eq!(r.levels.iter().map(|l| l.1).sum::<u64>(), r.events);
+                assert_eq!(r.timeline.iter().map(|t| t.2 as u64).sum::<u64>(), 1000);
+                assert_eq!(r.timeline.iter().map(|t| t.1 as u64).sum::<u64>(), r.events);
+                assert!(r.templates.iter().all(|t| t.files.iter().map(|f| f.count).sum::<u64>() == t.count));
+                assert_eq!(r.incidents[0].members.len(), 2, "{:?}", r.incidents);
+                for format in ALL {
+                    let text = render(&r, 4000, format);
+                    assert!(text.contains("Errors that are in another file, too, count once. Copies: "), "{text}");
+                    for name in ["shop", "wallet"] {
+                        assert!(text.contains(&format!("{name}{err}")), "{text}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// An error that only the copy has is not lost, and no machine is taken for the copy of another.
+#[test]
+fn machines_with_the_same_problem_are_no_copies() {
+    use logs2llm_core::Level;
+    let mut files =
+        with_copy("shop", "-out.log", "-err.log", "Z", &scattered(300, 1, |k| format!("customer {k} rejected")));
+    for s in [100, 40_000] {
+        files[1].1.push_str(&format!("{}Z ERROR cannot write to shop-out.log\n", at(s)));
+    }
+    let r = report(&files);
+    assert_eq!(level(&r, Level::Error), 302, "{}", render(&r, 4000, Format::Text));
+    assert!(render(&r, 1000, Format::Text).contains("cannot write to"));
+
+    // The same message, at the same minutes: a job every hour, or a backend that is down for all.
+    type Errors = fn(usize) -> Vec<(usize, String)>;
+    let alike: [Errors; 3] = [
+        |_| (0..24).map(|h| (h * 3600 + 120, "backup failed: disk is full".to_string())).collect(),
+        |host| (0..400).map(|k| (50_000 + k * 7 + (k * host) % 5, "backend is gone".to_string())).collect(),
+        |host| scattered(2000, host, |_| "backend is gone".to_string()),
+    ];
+    for (n, errors) in alike.iter().enumerate() {
+        let of = |host: usize| {
+            let mut log = service("shop", "Z");
+            log.extend(errors(host).into_iter().map(|(s, t)| (s, format!("{}Z ERROR {t}\n", at(s)))));
+            (format!("shop-{host}.log"), join(log))
+        };
+        let files: Vec<_> = (1..5).map(of).collect();
+        let r = report(&files);
+        assert!(r.files.iter().all(|f| f.repeats.is_none()), "{n}: {:?}", r.files);
+        assert_eq!(level(&r, Level::Error) as usize, 4 * errors(1).len(), "{n}");
+    }
+}
+
+/// Five services with steady errors, a job that fails every four hours, and three minutes without the wallet.
+fn busy_day(outage: bool) -> Vec<(String, String)> {
+    let calls = ["quote", "book", "close", "refund", "balance", "invoice", "history", "renew"];
+    let of = |(i, name): (usize, &&str)| {
+        let mut errors = scattered(1500, i, |k| format!("order refused for customer {}: limit reached", k * 31 % 9973));
+        for h in (0..24).step_by(4) {
+            errors.extend((0..40).map(|k| (h * 3600 + 1600 + k, format!("ledger export failed: row {k} is locked"))));
+        }
+        if i == 4 {
+            for (k, why) in ["unknown user", "bad code", "session is over"].iter().enumerate() {
+                errors.extend(scattered(60, 7 * k + 3, |_| format!("login failed: {why}")));
+            }
+        } else if outage {
+            let what = |k: usize| format!("{} call failed: wallet timed out after 10000 ms", calls[(k * 7 + i) % 8]);
+            errors.extend((0..260).map(|k| (13 * 3600 + 42 * 60 + k * 31 % 200, what(k))));
+        }
+        let [a, b] = with_copy(name, "-out.log", "-err.log", "", &errors);
+        [b, a]
+    };
+    ["store-10", "store-30", "store-60", "platform", "dashboard"].iter().enumerate().flat_map(of).collect()
+}
+
+#[test]
+fn an_outage_is_not_hidden_by_what_fails_every_day() {
+    let r = report(&busy_day(true));
+    let onset = r.onset.unwrap();
+    assert_eq!((onset / 1000 - 1_772_582_400) / 60, 13 * 60 + 42, "{onset}");
+    for format in [Format::Markdown, Format::Text] {
+        let text = render(&r, 4000, format);
+        // The entry with the details comes first.
+        let first = text.find("timed out after 10000 ms\n").unwrap_or_else(|| panic!("{text}"));
+        assert!(text.find("row 0 is locked\n").is_none_or(|other| first < other), "{text}");
+        assert!(text.contains("2026-03-04 13:42:00."), "{text}");
+    }
+    // A failure that comes back every four hours did not begin at one of them.
+    let steady = report(&busy_day(false));
+    assert_eq!(steady.onset, None, "{}", render(&steady, 2000, Format::Text));
+}
+
+/// A new version in each of many processes, and a warning that is there all day, among hundreds of rare messages.
+#[test]
+fn changes_and_warnings_are_named_among_rare_messages() {
+    let word = |i: usize| -> String { (0..7).map(|k| (b'a' + ((i * 7919) >> k) as u8 % 26) as char).collect() };
+    let stamp = |s: usize, p: usize| {
+        format!("Wed Mar 04 {:02}:{:02}:{:02} 2026 [{}]:", s / 3600, s / 60 % 60, s % 60, 9001 + p)
+    };
+    let worker = |p: usize| {
+        let mut log: Vec<(usize, String)> = Vec::new();
+        log.extend((0..2880).map(|i| (i * 30, format!("{}[INFO] session {} opened\n", stamp(i * 30, p), i * 7919))));
+        let rare = |i: usize| {
+            let (s, n) = ((i * 7919 + p * 13) % 86_000, p * 40 + i);
+            (s, format!("{}[INFO] {} {} {}\n", stamp(s, p), word(n), word(n + 700), word(n + 1900)))
+        };
+        log.extend((0..40).map(rare));
+        log.push((48_900 + p * 4, format!("{}[INFO] now at version 2.4.7\n", stamp(48_900 + p * 4, p))));
+        let trace = "stack traceback:\n\t./service/wallet.lua:120: in function 'revert'\n\t[C]: in ?\n";
+        let warning = |i: usize| {
+            let s = (i * 3517 + p * 977) % 86_000;
+            (s, format!("{}[WARN] revert booking {}\n{trace}", stamp(s, p), i * 7919 + p))
+        };
+        log.extend((0..23).map(warning));
+        (format!("worker-{p}.log"), join(log))
+    };
+    let workers: Vec<_> = (0..11).map(worker).collect();
+    let mut all = busy_day(true);
+    all.extend(workers.clone());
+    for (files, max) in [(&workers, 1000), (&workers, 4000), (&all, 4000), (&all, 16_000)] {
+        let r = report(files);
+        assert_eq!(level(&r, logs2llm_core::Level::Unknown), 0);
+        assert_eq!(level(&r, logs2llm_core::Level::Warn), 253);
+        for format in ALL {
+            let text = render(&r, max, format);
+            for needed in ["now at version", "revert booking"] {
+                assert!(text.contains(needed), "{needed} at {max}\n{text}");
+            }
+        }
+    }
+    // Nothing else is left out without a word.
+    let text = render(&report(&all), 500, Format::Text);
+    assert!(text.contains("revert booking") || text.contains("kinds of WARN"), "{text}");
+}

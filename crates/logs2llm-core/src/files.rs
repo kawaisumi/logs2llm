@@ -46,6 +46,9 @@ pub struct FileReport {
     /// Events whose template is known for this input. Less than `events` after
     /// a filter, or when the limit for such pairs was reached.
     pub counted: u64,
+    /// Index of another input that holds the same errors, as when one log collects all output and a
+    /// second one only errors. These errors are counted there and nowhere else.
+    pub repeats: Option<usize>,
 }
 
 /// How many events of a template came from an input.
@@ -100,7 +103,10 @@ pub(crate) struct FileStats {
     pub counted: u64,
     /// Events with a time before 2001.
     early: u64,
-    minutes: Vec<(i32, u32)>,
+    /// Minute, number of errors, and a hash of them that does not depend on their order.
+    minutes: Vec<(i32, u32, u32)>,
+    /// Another input with the same errors.
+    pub repeats: Option<usize>,
     partial: bool,
     days: BTreeSet<i32>,
     /// Minutes that say how often errors are, without long times in which nothing was logged.
@@ -119,15 +125,16 @@ impl FileStats {
             counted: 0,
             early: 0,
             minutes: Vec::new(),
+            repeats: None,
             partial: false,
             days: BTreeSet::new(),
             active: None,
         }
     }
 
-    /// `all` counts the minutes of all inputs.
+    /// `head` is the message. `all` counts the minutes of all inputs.
     #[inline]
-    pub fn add(&mut self, level: Level, ts: Option<i64>, all: &mut usize) {
+    pub fn add(&mut self, level: Level, ts: Option<i64>, head: &[u8], all: &mut usize) {
         self.events += 1;
         self.unknown += u64::from(level == Level::Unknown);
         if let Some(ts) = ts {
@@ -145,16 +152,24 @@ impl FileStats {
         self.errors += 1;
         let Some(ts) = ts else { return };
         let minute = ts.div_euclid(MINUTE) as i32;
+        // The second tells two copies of a line from two machines with the same problem. Only the one within
+        // the minute, so that a job that fails every hour looks the same each time and proves nothing.
+        let second = ts.div_euclid(1000).rem_euclid(60) as u64;
+        let hash = crate::mask::hash_bytes(&head[..head.len().min(256)]).wrapping_add(second);
+        let hash = (hash.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
         let at = match self.minutes.last() {
             Some(l) if l.0 == minute => Ok(self.minutes.len() - 1),
             Some(l) if l.0 > minute => self.minutes.binary_search_by_key(&minute, |m| m.0),
             _ => Err(self.minutes.len()),
         };
         match at {
-            Ok(i) => self.minutes[i].1 = self.minutes[i].1.saturating_add(1),
+            Ok(i) => {
+                let m = &mut self.minutes[i];
+                (m.1, m.2) = (m.1.saturating_add(1), m.2.wrapping_add(hash));
+            }
             Err(_) if self.minutes.len() >= MAX_MINUTES || *all >= MAX_ALL_MINUTES => self.partial = true,
             Err(i) => {
-                self.minutes.insert(i, (minute, 1));
+                self.minutes.insert(i, (minute, 1, hash));
                 *all += 1;
             }
         }
@@ -230,6 +245,7 @@ impl FileStats {
             worst_minute: self.minutes.iter().rev().max_by_key(|m| m.1).map(|m| (m.0 as i64 * MINUTE, m.1)),
             partial: self.partial || self.errors > 0 && self.episodes(self.usual()).len() > MAX_EPISODES,
             counted: self.counted,
+            repeats: self.repeats,
         }
     }
 
@@ -272,7 +288,7 @@ impl FileStats {
         // Devices begin in 1970 or 2000 until their clock is set. That is no moment to compare.
         let unset = self.early * 2 <= self.zones.iter().sum();
         let from = if unset { YEAR_2001 / MINUTE } else { i64::MIN };
-        for &(minute, n) in self.minutes.iter().filter(|m| m.0 as i64 >= from && unusual(usual, m.1, span)) {
+        for &(minute, n, _) in self.minutes.iter().filter(|m| m.0 as i64 >= from && unusual(usual, m.1, span)) {
             match out.last_mut() {
                 Some(e) if minute as i64 - e.end <= NEAR => {
                     e.end = minute as i64;
@@ -316,13 +332,73 @@ pub(crate) struct Kind<'a> {
     pub files: &'a [FileCount],
 }
 
+/// Minutes of an input that are looked up in the others.
+const PROBES: usize = 64;
+
+/// Finds inputs whose errors are all in another input, too, such as `app-error.log` next to `app.log`.
+/// Several inputs that failed alike are no copies: their messages or seconds differ.
+pub(crate) fn find_repeats(files: &mut [FileStats]) {
+    let known = |f: &FileStats| !f.minutes.is_empty() && !f.partial;
+    let mut order: Vec<usize> = (0..files.len()).filter(|&i| known(&files[i])).collect();
+    // The input with more in it is the one to keep.
+    order.sort_by_key(|&i| (std::cmp::Reverse(files[i].events), i));
+    let mut holders: HashMap<(i32, u32, u32), Vec<usize>> = HashMap::new();
+    for &i in &order {
+        let m = &files[i].minutes;
+        m.iter().step_by(m.len().div_ceil(PROBES)).for_each(|m| _ = holders.entry(*m).or_default());
+    }
+    for &i in &order {
+        for m in &files[i].minutes {
+            if let Some(h) = holders.get_mut(m).filter(|h| h.len() < 8) {
+                h.push(i);
+            }
+        }
+    }
+    // Those that were looked at before and are no copies.
+    let mut kept = vec![false; files.len()];
+    for &i in &order {
+        kept[i] = true;
+        let m = &files[i].minutes;
+        let mut hits: HashMap<usize, usize> = HashMap::new();
+        for m in m.iter().step_by(m.len().div_ceil(PROBES)) {
+            holders[m].iter().for_each(|&f| *hits.entry(f).or_default() += 1);
+        }
+        let earlier = hits.iter().filter(|(f, _)| **f != i && kept[**f]);
+        let best = earlier.map(|(f, n)| (*n, std::cmp::Reverse(*f))).max();
+        let Some((_, std::cmp::Reverse(other))) = best else { continue };
+        let theirs = &files[other].minutes;
+        let same = |m: &&(i32, u32, u32)| theirs.binary_search_by_key(&m.0, |t| t.0).is_ok_and(|k| theirs[k] == **m);
+        let (mut errors, mut kinds) = (0, BTreeSet::new());
+        for m in m.iter().filter(same) {
+            errors += m.1 as u64;
+            kinds.insert(m.2);
+        }
+        // A few equal minutes are enough when the names say that one holds the output and one the errors.
+        let enough = if siblings(&files[i].name, &files[other].name) { 1 } else { 5 };
+        if kinds.len() >= enough && errors * 10 >= files[i].errors * 8 {
+            files[i].repeats = Some(other);
+            kept[i] = false;
+        }
+    }
+}
+
+/// `api-err.log` and `api-out.log`, `app.error.log` and `app.log`: the same but for the name of a stream.
+fn siblings(a: &str, b: &str) -> bool {
+    const STREAMS: &[&str] = &["out", "err", "error", "errors", "stdout", "stderr", "output", "combined", "all"];
+    let stem = |s: &str| {
+        let words = s.split(|c: char| !c.is_alphanumeric()).map(str::to_lowercase);
+        words.filter(|w| !STREAMS.contains(&&w[..])).collect::<Vec<_>>()
+    };
+    a != b && stem(a) == stem(b)
+}
+
 /// Finds the moments when several inputs began to fail, most telling first.
 pub(crate) fn incidents(files: &[FileStats], kinds: &[Kind]) -> Vec<Incident> {
     let mut all = Vec::new();
     let mut starts = Starts::new();
     // Clocks with and without a time zone cannot be compared.
     for (zone, no_year) in [(Zone::Utc, false), (Zone::AsWritten, false), (Zone::AsWritten, true)] {
-        let like = |f: &FileStats| f.span() > 0 && f.zone() == zone && f.no_year() == no_year;
+        let like = |f: &FileStats| f.repeats.is_none() && f.span() > 0 && f.zone() == zone && f.no_year() == no_year;
         let same: Vec<usize> = (0..files.len()).filter(|&i| like(&files[i])).collect();
         if same.len() > 1 {
             together(files, &same, kinds, &mut starts, &mut all);
@@ -584,9 +660,9 @@ mod tests {
             let mut times: Vec<i64> =
                 (0..[0, 5, 40, 400][i % 4]).map(|_| dice.below(DAY as u64 * 60_000) as i64).collect();
             times.extend([0, DAY * MINUTE - 1]);
-            f.add(Level::Info, Some(0), &mut 0);
-            f.add(Level::Info, Some(DAY * MINUTE - 1), &mut 0);
-            times[2.min(times.len())..].iter().for_each(|t| f.add(Level::Error, Some(*t), &mut 0));
+            f.add(Level::Info, Some(0), b"", &mut 0);
+            f.add(Level::Info, Some(DAY * MINUTE - 1), b"", &mut 0);
+            times[2.min(times.len())..].iter().for_each(|t| f.add(Level::Error, Some(*t), b"", &mut 0));
             f
         };
         (0..30).map(|i| noise(i, dice)).collect()
@@ -594,7 +670,7 @@ mod tests {
 
     fn fail(f: &mut FileStats, minute: i64, n: usize, dice: &mut Dice) {
         for _ in 0..n {
-            f.add(Level::Error, Some(minute * MINUTE + dice.below(100_000) as i64), &mut 0);
+            f.add(Level::Error, Some(minute * MINUTE + dice.below(100_000) as i64), b"", &mut 0);
         }
     }
 
@@ -641,9 +717,9 @@ mod tests {
         let mut dice = Dice(11);
         for per_day in [20, 400, 3000, 100_000, 1_000_000] {
             let mut f = FileStats::new("x");
-            f.add(Level::Info, Some(0), &mut 0);
-            f.add(Level::Info, Some(DAY * MINUTE - 1), &mut 0);
-            (0..per_day).for_each(|_| f.add(Level::Error, Some(dice.below(86_400_000) as i64), &mut 0));
+            f.add(Level::Info, Some(0), b"", &mut 0);
+            f.add(Level::Info, Some(DAY * MINUTE - 1), b"", &mut 0);
+            (0..per_day).for_each(|_| f.add(Level::Error, Some(dice.below(86_400_000) as i64), b"", &mut 0));
             assert!(f.episodes(f.usual()).is_empty(), "{per_day}");
             fail(&mut f, 600, 3 * per_day / 1440 + 30, &mut dice);
             assert_eq!(f.episodes(f.usual()).len(), 1, "{per_day}");
@@ -653,9 +729,9 @@ mod tests {
     #[test]
     fn a_long_outage_is_not_the_usual_state() {
         let mut f = FileStats::new("x");
-        f.add(Level::Info, Some(0), &mut 0);
-        f.add(Level::Info, Some(60 * MINUTE - 1), &mut 0);
-        (25..60).for_each(|m| (0..40).for_each(|_| f.add(Level::Error, Some(m * MINUTE), &mut 0)));
+        f.add(Level::Info, Some(0), b"", &mut 0);
+        f.add(Level::Info, Some(60 * MINUTE - 1), b"", &mut 0);
+        (25..60).for_each(|m| (0..40).for_each(|_| f.add(Level::Error, Some(m * MINUTE), b"", &mut 0)));
         let e = f.episodes(f.usual());
         assert!(e.len() == 1 && e[0].start == 25 && e[0].end == 59);
     }

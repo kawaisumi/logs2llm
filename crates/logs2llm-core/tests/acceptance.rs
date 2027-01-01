@@ -651,7 +651,7 @@ fn log_writers_are_recognized() {
     fn at(s: usize) -> String {
         format!("{:02}:{:02}:{:02}", 10 + s / 3600, s / 60 % 60, s % 60)
     }
-    let writers: [(&str, bool, Line); 11] = [
+    let writers: [(&str, bool, Line); 16] = [
         ("laravel", true, |s, l, m| format!("[2026-05-01 {}] production.{l}: {m}", at(s))),
         ("ruby logger", true, |s, l, m| format!("{}, [2026-05-01T{}.123456 #41] {l:>5} -- : {m}", &l[..1], at(s))),
         ("mongodb", true, |s, l, m| {
@@ -670,6 +670,11 @@ fn log_writers_are_recognized() {
             let l = if l == "INFO" { "mpm_event:notice" } else { "core:error" };
             format!("[Fri May 01 {}.123456 2026] [{l}] [pid 41:tid 7] {m}", at(s))
         }),
+        ("process id", true, |s, l, m| format!("Fri May 01 {} 2026 [9001]:[{l}] {m}", at(s))),
+        ("process id, apart", true, |s, l, m| format!("2026-05-01 {} [9001] [{l}] {m}", at(s))),
+        ("logback", true, |s, l, m| format!("2026-05-01 {}.123 [main] {l:<5} shop.Svc - {m}", at(s))),
+        ("node and thread", true, |s, l, m| format!("[2026-05-01T{}][node-1][http-nio-8][{l}] {m}", at(s))),
+        ("lower case", true, |s, l, m| format!("2026-05-01 {} [pool 7]: [{}] {m}", at(s), l.to_lowercase())),
         // Nothing tells the day from the year, but the level is clear.
         ("spark", false, |s, l, m| format!("26/05/01 {} {l} shop.Svc: {m}", at(s))),
         ("hadoop, old", false, |s, l, m| format!("260501 {} 148 {l} shop.Svc: {m}", at(s).replace(':', ""))),
@@ -1137,4 +1142,42 @@ fn two_objects_in_a_message_are_counted_apart() {
     let log: String = (0..1000).map(|i| format!("INFO req {{\"code\":1}} reply {{\"code\":{}}}\n", i % 2)).collect();
     let out = render(&analyze(log.as_bytes()), 1000, Format::Text);
     assert!(out.contains("code (2nd JSON) 0 x500, 1 x500") && !out.contains("x1500"), "{out}");
+}
+
+/// Words in brackets or capitals behind a time are not always a level.
+#[test]
+fn brackets_without_a_level_are_left_alone() {
+    for text in [
+        "[9001]: session closed",
+        "[a][b][c][d][INFO] x",
+        "[main] INFORM the user",
+        "[9001] [info desk] closed",
+        "[x[INFO] y",
+    ] {
+        let r = analyze(format!("2026-05-01 10:00:00 {text}\n").repeat(3000).as_bytes());
+        assert_eq!(r.levels, [(Level::Unknown, 3000)], "{text}");
+    }
+    // What the line states counts more than its words.
+    let r = analyze("2026-05-01 10:00:00 [7]:[INFO] retry failed jobs\n".repeat(3000).as_bytes());
+    assert_eq!(r.levels, [(Level::Info, 3000)]);
+}
+
+#[test]
+fn lua_traces_stay_with_their_message() {
+    let mut log = String::new();
+    for i in 0..3000 {
+        let _ = writeln!(log, "2026-05-01 10:{:02}:{:02} [INFO] session {} opened", i / 60, i % 60, i * 7919);
+        if i % 100 == 5 {
+            let _ = writeln!(log, "2026-05-01 10:{:02}:{:02} [WARN] cannot revert {i}", i / 60, i % 60);
+            log.push_str(
+                "stack traceback:\n\t[C]: in function 'error'\n\t./service/wallet.lua:120: in function 'revert'\n",
+            );
+            log.push_str("\t./main.lua:44: in main chunk\n\t[C]: in ?\n");
+        }
+    }
+    let r = analyze(log.as_bytes());
+    assert_eq!(r.levels, [(Level::Warn, 30), (Level::Info, 3000)]);
+    let t = &r.templates[0];
+    assert!(t.count == 30 && t.stack.contains("wallet.lua:120"), "{t:?}");
+    assert!(render(&r, 1000, Format::Text).contains("./service/wallet.lua:120: in function 'revert'"));
 }

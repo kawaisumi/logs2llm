@@ -34,10 +34,13 @@ impl Renderer<'_> {
         format!("No file has a time from {from} to {to} ({gap}): {a} ends, {b} begins.")
     }
 
-    /// Files with something to tell, those with the most errors first.
+    /// Files with something to tell, those with the most errors first. What only repeats another one is named elsewhere.
     fn rows(&self) -> Vec<usize> {
         let f = &self.report.files;
-        let mut rows: Vec<usize> = (0..f.len()).filter(|&i| f[i].errors > 0 || f[i].unknown_levels).collect();
+        let mut rows: Vec<usize> = (0..f.len())
+            .filter(|&i| f[i].errors > 0 || f[i].unknown_levels)
+            .filter(|&i| f[i].repeats.is_none())
+            .collect();
         rows.sort_by_key(|&i| (std::cmp::Reverse(f[i].errors), i));
         rows
     }
@@ -110,7 +113,8 @@ impl Renderer<'_> {
         }
         let of = |f: &FileReport| if r.filtered { f.counted } else { f.events };
         let percent = r.files.iter().zip(&shown).map(|(f, n)| (n * 100).checked_div(of(f)).unwrap_or(100) as u32);
-        let silent = r.files.iter().zip(&named).filter(|(f, named)| f.errors > 0 && !**named).count();
+        let silent =
+            r.files.iter().zip(&named).filter(|(f, named)| f.errors > 0 && f.repeats.is_none() && !**named).count();
         (percent.collect(), silent)
     }
 
@@ -222,6 +226,18 @@ impl Renderer<'_> {
         Value::Object(m)
     }
 
+    /// Which files hold the errors of another one.
+    fn repeated(&self) -> Option<String> {
+        let f = &self.report.files;
+        let all: Vec<(usize, usize)> = (0..f.len()).filter_map(|i| f[i].repeats.map(|of| (i, of))).collect();
+        let max = if self.options.max_tokens < 1500 { 2 } else { 6 };
+        let names: Vec<String> =
+            all.iter().take(max).map(|&(i, of)| format!("{} (in {})", self.file(i), self.file(of))).collect();
+        let more = if all.len() > max { format!(" and {} more", all.len() - max) } else { String::new() };
+        let names = names.join(", ");
+        (!all.is_empty()).then(|| format!("Errors that are in another file, too, count once. Copies: {names}{more}."))
+    }
+
     /// What the comparison of the files could not take into account.
     fn not_compared(&self) -> Option<String> {
         let f = &self.report.files;
@@ -302,6 +318,9 @@ impl Renderer<'_> {
         if all.len() > room.moments {
             let _ = writeln!(s, "Moments when files failed together, not listed: {}.", all.len() - room.moments);
         }
+        if let Some(note) = self.repeated() {
+            let _ = writeln!(s, "{note}");
+        }
         // With two or three files and little room, the errors say it all.
         if r.files.len() <= 3 && self.options.max_tokens < 1000 {
             return;
@@ -326,7 +345,8 @@ impl Renderer<'_> {
         if !unknown.is_empty() {
             others.push(format!("{} without known levels", unknown.len()));
         }
-        let fine: Vec<usize> = (0..r.files.len()).filter(|i| !rows.contains(i) && r.files[*i].events > 0).collect();
+        let fine = |i: &usize| !rows.contains(i) && r.files[*i].repeats.is_none();
+        let fine: Vec<usize> = (0..r.files.len()).filter(|i| fine(i) && r.files[*i].events > 0).collect();
         if !fine.is_empty() {
             let mut names = String::new();
             if fine.len() <= 5 && self.options.max_tokens >= 1000 {
@@ -375,7 +395,13 @@ impl Renderer<'_> {
         let listed = &rows[..room.rows.min(rows.len())];
         m.insert("files".into(), json!(listed.iter().map(|&i| self.json_row(i, shown[i])).collect::<Vec<_>>()));
         m.insert("omitted_files".into(), json!(rows.len() - listed.len()));
-        m.insert("files_without_errors".into(), json!(r.files.len() - rows.len()));
+        m.insert(
+            "files_without_errors".into(),
+            json!(r.files.iter().filter(|f| f.errors == 0 && !f.unknown_levels).count()),
+        );
+        if let Some(note) = self.repeated() {
+            m.insert("repeated_files".into(), json!(note));
+        }
         m.insert("files_with_unlisted_errors".into(), json!(silent));
         let all = &r.incidents;
         let moments: Vec<Value> = all.iter().take(room.moments).map(|i| self.json_moment(i)).collect();

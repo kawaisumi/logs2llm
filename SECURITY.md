@@ -36,6 +36,9 @@ but there is always one more way to write a secret. Treat a report like the log 
 - A structure below the name of a secret (`password: Foo {`) that never closes, or that has more than 64 lines or 4,096 bytes: only
   its beginning is masked. The same goes for what follows a stack frame, or an indented line with a time or a level such as
   `ERROR`, inside it. If it does close, everything in it is masked, an error message included.
+- Random values below an ordinary name. Base64 of 28 signs or more, or of 18 or more that ends in `=`, is hidden under any name,
+  hexadecimal keys only below names such as `key`, `sign` or `encrypted`. About one random value in a hundred has too few
+  digits or capitals to be told from words. An ID or a checksum that looks like a key is hidden, too.
 - Lists of `tokens` that consist of digits only, as in `access_tokens=123,456`, because they look like a count.
 - The block below `password: |` when a comment of more than about 250 characters follows the `|`.
 - Sentences that mention a secret and its value in their own words, such as `password was x`.

@@ -515,6 +515,8 @@ const WRITERS: &[(&str, usize)] = &[
     ("2026-05-01T10:00:00.123+09:00 ERROR 1 --- [shop] [main] c.a.Svc : ", 0),
     ("[Fri May 01 10:00:00 2026] [error] ", 0),
     ("[Fri May 01 10:00:00.123456 2026] [core:error] [pid 41] [client 192.0.2.1:5000] ", 0),
+    ("Fri May 01 10:00:00 2026 [9001]:[ERROR] ", 0),
+    ("2026-05-01 10:00:00.123 [main] INFO  shop.Svc - ", 0),
     ("26/05/01 10:00:00 ERROR shop.Svc: ", 0),
     ("260501 100000 41 ERROR shop.Svc: ", 0),
     ("fail: Shop.Worker[0]\n", 6),
@@ -607,6 +609,95 @@ fn no_half_secret_hides_the_next_line() {
     fail_on(hidden, HALVES.len() * 2 * NEXT.len() * HEADS.len());
 }
 
+/// Encrypted parameters, keys and signatures whose name alone says little. What they look like does.
+#[test]
+fn random_values_without_a_secret_name() {
+    let mut x = 0x9e37_79b9_7f4a_7c15u64;
+    let mut dice = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let set = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    // The length of base64, and its padding: 16, 32, 48 and 31 bytes.
+    let forms = [(22, "=="), (43, "="), (64, ""), (42, "==")];
+    const PLACES: &[&str] = &[
+        "{\"param\":\"V\"}",
+        "body {\\\"param\\\":\\\"V\\\"}",
+        "param=V",
+        "param=V ok",
+        "param: V, next",
+        "GET /a?shop=1&data=V&b=2 200",
+        "GET /a?shop=1&data=V HTTP/1.1",
+        "<param>V</param>",
+        "got V from upstream",
+        "url=http%3A%2F%2Fh%2F%3Fparam%3DV",
+    ];
+    let escape = |v: &str, how: usize| match how {
+        0 => v.to_string(),
+        1 => v.replace('/', "\\/"),
+        2 => v.replace('/', "%2F").replace('+', "%2B").replace('=', "%3D"),
+        3 => v.replace('/', "%2f").replace('+', "%2b").replace('=', "%3d"),
+        _ => v.replace('/', "%252F").replace('+', "%252B").replace('=', "%253D"),
+    };
+    let (mut leaks, mut all) = (Vec::new(), 0);
+    for (n, pad) in forms {
+        for place in PLACES {
+            for how in 0..5 {
+                for _ in 0..40 {
+                    let value: String = (0..n).map(|_| set[dice(64)] as char).collect::<String>() + pad;
+                    let value = escape(&value, how);
+                    let text = place.replace('V', &value);
+                    let clean = String::from_utf8_lossy(&logs2llm_core::redact::redact(text.as_bytes())).into_owned();
+                    all += 1;
+                    // A sign in front of the value may stay, not a piece of it.
+                    let pieces = value.as_bytes().windows(8).any(|w| clean.contains(std::str::from_utf8(w).unwrap()));
+                    if pieces {
+                        leaks.push(format!("{text}  ->  {clean}"));
+                    }
+                }
+            }
+        }
+    }
+    // About 1% of random text has few digits or capitals and looks like a name.
+    assert!(leaks.len() * 50 < all, "{} of {all}\n{}", leaks.len(), leaks[..leaks.len().min(20)].join("\n"));
+
+    let hex = "0123456789abcdef0123456789abcdef";
+    let values =
+        [hex.to_string(), hex.to_uppercase(), hex.repeat(2), hex[6..14].repeat(5), "aB3dE5fG7hJ9kL1m".to_string()];
+    let names = ["key", "Key", "KEY", "sign", "md5_key", "md5Key", "agentKey", "encrypt_data", "cipherText"];
+    let styles = [
+        "K=V",
+        "K: V",
+        "\"K\":\"V\"",
+        "{\\\"K\\\":\\\"V\\\"}",
+        "{\\\\\\\"K\\\\\\\":\\\\\\\"V\\\\\\\"}",
+        "'K': 'V'",
+        "K = 'V'",
+        "a=1&K=V&b=2",
+        "a%3D1%26K%3DV%26b",
+        "<K>V</K>",
+        "K:V,",
+        "[K:V]",
+        "K => V",
+        "%22K%22%3A%22V%22",
+    ];
+    let mut leaks = Vec::new();
+    for style in styles {
+        for name in names {
+            for value in &values {
+                let text = style.replace('V', "\0").replace('K', name).replace('\0', value);
+                let clean = String::from_utf8_lossy(&logs2llm_core::redact::redact(text.as_bytes())).into_owned();
+                if clean.contains(&value[4..12]) {
+                    leaks.push(format!("{text}  ->  {clean}"));
+                }
+            }
+        }
+    }
+    fail_on(leaks, styles.len() * names.len() * values.len());
+}
+
 /// The time may grow with the input and no faster, for every notation, on one
 /// line, inside JSON, and in lines that are searched together. An absolute limit
 /// missed a search that was quadratic, because its input was not long enough.
@@ -648,7 +739,19 @@ fn time_grows_linearly() {
     ];
     let pem = ["BEGIN", "END"].map(|s| format!("-----{s} PRIVATE KEY----- "));
     // Each kind of name has rules of its own for where its value ends.
-    let kinds = ["authorization", "cookie", "seed phrase", "connection_string", "Bearer", "PWD", "pin", "sig", "pass"];
+    let kinds = [
+        "key",
+        "encrypt_data",
+        "authorization",
+        "cookie",
+        "seed phrase",
+        "connection_string",
+        "Bearer",
+        "PWD",
+        "pin",
+        "sig",
+        "pass",
+    ];
     let ends =
         ["K=a, ", "K: a; ", "K=a\" ", "K: a b, ", "K: \"a ", "\"K: a ", "K: | # ", "K: the ", "K: null, ", "K: [a, "];
     let named = NAMES.iter().chain(&kinds).flat_map(|name| ends.iter().map(move |s| fill(s, name, "a")));

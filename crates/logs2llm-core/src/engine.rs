@@ -164,6 +164,8 @@ pub struct TemplateReport {
     pub departures: Vec<String>,
     /// Holds everything of its level that came after the limit of templates.
     pub overflow: bool,
+    /// Position in the order of discovery.
+    pub(crate) id: usize,
 }
 
 /// An average that differs between the baseline and the incident.
@@ -385,7 +387,7 @@ impl Analyzer {
         if side == Side::Incident {
             self.levels[e.level as usize] += 1;
             if let Some(f) = self.files.last_mut() {
-                f.add(e.level, e.ts, &mut self.minutes);
+                f.add(e.level, e.ts, e.head, &mut self.minutes);
             }
             if let Some(ts) = e.ts {
                 self.range = (self.range.0.min(ts), self.range.1.max(ts));
@@ -810,7 +812,8 @@ impl Analyzer {
     }
 
     /// Finds the moment when errors started or jumped, apart from background noise.
-    fn onset(&self, active: usize, background: &[bool]) -> Option<i64> {
+    /// `common` is the largest failure that several inputs have in common: its start and its errors.
+    fn onset(&self, active: usize, background: &[bool], common: Option<(i64, u64)>) -> Option<i64> {
         if active < 6 {
             return None;
         }
@@ -825,20 +828,34 @@ impl Analyzer {
             .filter(|(s, _)| s.count[1] >= 5 && s.count[1] * 5 >= total)
             .filter(|(s, _)| s.first > late && s.first <= s.last)
             .max_by_key(|(s, _)| s.count[1])
-            .map(|(s, _)| s.first);
-        if begin.is_some() {
-            return begin;
+            .map(|(s, _)| (s.first, s.count[1]));
+        // What failed everywhere at once says more than an error that is merely new, unless it began then, too.
+        let common = common.filter(|c| c.0 > self.range.0 + 60_000);
+        if let Some((first, n)) = begin {
+            let other = common.filter(|c| first.abs_diff(c.0) > 5 * 60_000 && c.1 * 2 >= n);
+            return Some(other.map_or(first, |c| c.0));
         }
         let mut sums = [0u64; BUCKETS];
         errors().for_each(|(_, hist)| sums.iter_mut().zip(hist).for_each(|(a, &b)| *a += b as u64));
         // Buckets are wide when one early event stretches the time line.
         let first = errors().filter(|(s, _)| s.first <= s.last).map(|(s, _)| s.first).min().unwrap_or(i64::MIN);
         let mut before = 0u64;
+        let (mut most, mut jump): (u64, Option<(usize, u64)>) = (0, None);
         for (i, &n) in sums.iter().enumerate().take(active) {
-            if i >= 3 && n * i as u64 > 4 * before && n >= 10 {
-                return Some((self.scale.origin + i as i64 * self.scale.width).max(first));
+            // What comes back every few hours is no change, and a small burst is not the outage that follows it.
+            let higher = n >= 2 * most && jump.is_none_or(|(_, j)| n >= 4 * j);
+            if i >= 3 && n * i as u64 > 4 * before && n >= 10 && higher {
+                let climbs = jump.filter(|j| j.0 + 1 == i).map(|j| j.0);
+                jump = Some((climbs.unwrap_or(i), n));
             }
             before += n;
+            most = most.max(n);
+        }
+        if let Some(c) = common.filter(|c| jump.is_none_or(|j| c.1 * 4 >= j.1)) {
+            return Some(c.0);
+        }
+        if let Some((i, _)) = jump {
+            return Some((self.scale.origin + i as i64 * self.scale.width).max(first));
         }
         // A single fatal event is a moment, too.
         let fatal =
@@ -867,8 +884,52 @@ impl Analyzer {
         named.take(3).collect()
     }
 
+    /// Takes errors that another input holds, too, out of all counts. Returns the share of each template that is left.
+    fn drop_repeats(&mut self) -> Vec<f64> {
+        files::find_repeats(&mut self.files);
+        let repeats: Vec<Option<usize>> = self.files.iter().map(|f| f.repeats).collect();
+        let mut left = vec![1.0; self.stats.len()];
+        if repeats.iter().all(Option::is_none) {
+            return left;
+        }
+        for (id, (s, t)) in self.stats.iter_mut().zip(&self.drain.templates).enumerate() {
+            if t.level < Level::Error {
+                continue;
+            }
+            let all = s.files.clone();
+            let count = |file: usize| all.binary_search_by_key(&(file as u32), |f| f.0).map_or(0, |i| all[i].1);
+            let mut twice = 0;
+            for f in &mut s.files {
+                // An error that only the copy has still counts.
+                let same = repeats[f.0 as usize].map_or(0, |other| f.1.min(count(other)));
+                f.1 -= same;
+                twice += same;
+            }
+            if twice == 0 {
+                continue;
+            }
+            s.files.retain(|f| f.1 > 0);
+            let old = s.count[1];
+            s.count[1] -= twice;
+            left[id] = s.count[1] as f64 / old as f64;
+            self.levels[t.level as usize] -= twice;
+            self.events[1] -= twice;
+            // Where the other copy of each one is in time is not known, so all buckets shrink alike.
+            let (mut read, mut kept) = (0u64, 0u64);
+            for (b, n) in self.hists[id].iter_mut().enumerate() {
+                read += *n as u64;
+                let now = (read as u128 * s.count[1] as u128 / old as u128) as u64;
+                let gone = *n - (now - kept) as u32;
+                *n -= gone;
+                kept = now;
+                self.all[b] = self.all[b].saturating_sub(gone);
+                self.errors[b] = self.errors[b].saturating_sub(gone);
+            }
+        }
+        left
+    }
+
     fn report(mut self, is_diff: bool) -> Report {
-        let total = self.events[1];
         let mut cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
         // Without names, inputs are parts of one log.
         let several = self.files.iter().filter(|f| !f.name.is_empty()).count() > 1;
@@ -881,6 +942,11 @@ impl Analyzer {
             // The time between two files is no pause of either.
             cover[1].keep(|from, to| self.files.iter().any(|f| f.spans(from, to)));
         }
+        let left = match several && !is_diff {
+            true => self.drop_repeats(),
+            false => vec![1.0; self.stats.len()],
+        };
+        let total = self.events[1];
         let (before, now) = (cover[0].length, cover[1].length);
         // A few seconds say nothing about how long a log is.
         let timed = is_diff && before >= 60_000 && now >= 1000;
@@ -893,11 +959,35 @@ impl Analyzer {
             w => (1 + (self.range.1 - self.scale.origin) / w) as usize,
         };
         let background: Vec<bool> = (0..self.stats.len()).map(|i| self.background(i, active)).collect();
-        let onset = self.onset(active, &background);
+        let (mut files, mut incidents) = (Vec::new(), Vec::new());
+        if several && !is_diff {
+            let count = |&(file, count): &(u32, u64)| FileCount { file: file as usize, count };
+            let from: Vec<Vec<FileCount>> = self.stats.iter().map(|s| s.files.iter().map(count).collect()).collect();
+            let kinds = self.stats.iter().zip(&self.drain.templates).zip(&from).map(|((s, t), files)| Kind {
+                error: t.level >= Level::Error && !t.overflow,
+                seen: (s.first <= s.last).then_some((s.first, s.last)),
+                files,
+            });
+            incidents = files::incidents(&self.files, &kinds.collect::<Vec<_>>());
+            files = self.files.iter().map(FileStats::report).collect();
+        }
+        let size_of = |i: &Incident| i.members.iter().map(|m| m.errors).sum::<u64>();
+        let outage =
+            incidents.iter().filter(|i| i.certain && i.times == 1 && size_of(i) >= 10).max_by_key(|i| size_of(i));
+        let onset = self.onset(active, &background, outage.map(|i| (i.start, size_of(i))));
+        // The buckets of that failure, if they are only a part of the log.
+        let outage = outage.and_then(|i| {
+            let at =
+                |ts: i64| ((ts - self.scale.origin) / self.scale.width.max(1)).clamp(0, BUCKETS as i64 - 1) as usize;
+            let part = at(i.start)..=at(i.end + 60_000);
+            (part.clone().count() * 4 <= active).then_some(part)
+        });
         let onset_bucket = onset.and_then(|t| self.scale.bucket(t));
         let kept = self.keeper.finish(self.config.redact, display);
         let mut templates: Vec<TemplateReport> = Vec::new();
-        for (((t, s), hist), noise) in self.drain.templates.iter().zip(self.stats).zip(&self.hists).zip(background) {
+        for (id, (((t, s), hist), noise)) in
+            self.drain.templates.iter().zip(self.stats).zip(&self.hists).zip(background).enumerate()
+        {
             let burst = ranker::burst(hist, active);
             let change = is_diff.then(|| diff::classify(s.count[0], s.count[1], size));
             let varies = |token: usize| t.varies(token);
@@ -933,8 +1023,10 @@ impl Analyzer {
             // Something rare that happened just before the errors is a likely cause.
             // A change to the system can take a while to do harm.
             let just = || onset_bucket.is_some_and(|b| hist[b.saturating_sub(1)..=b].iter().any(|&n| n > 0));
-            let rare = t.level < Level::Error && s.count[1] <= (total / 1000).max(20);
-            let cause = rare && (just() || s.count[1] <= 5 && ranker::is_change(&text));
+            let rare = t.level < Level::Error && s.count[1] <= (total / 1000).max(20).max(2 * s.files.len() as u64);
+            // A change can be reported by each of several processes that log into files of their own.
+            let once = s.count[1] <= 5.max(2 * s.files.len() as u64);
+            let cause = rare && (just() || once && ranker::is_change(&text));
             let before_onset = onset.filter(|&at| cause && s.first <= at).map(|at| match s.last {
                 last if last <= at => at - last,
                 _ if just() => 0,
@@ -954,6 +1046,16 @@ impl Analyzer {
                 seen.push(new);
                 !known
             });
+            if left[id] < 1.0 {
+                let rest = |n: u64| ((n as f64 * left[id]).round() as u64).max(1);
+                for v in &mut values {
+                    v.more = if v.more > 0 { rest(v.more) } else { 0 };
+                    v.values.iter_mut().for_each(|x| x.count = rest(x.count));
+                }
+            }
+            // What several inputs failed with at the same time.
+            let then = outage.clone().map_or(0, |part| hist[part].iter().map(|&n| n as u64).sum::<u64>());
+            let base = base + if t.level >= Level::Error && then * 2 > s.count[1] { 25.0 } else { 0.0 };
             // One job that comes back again and again.
             let base = base + if values.iter().any(|v| v.recurring > 0) { 20.0 } else { 0.0 };
             let score = match change {
@@ -997,6 +1099,7 @@ impl Analyzer {
                 arrivals,
                 departures,
                 overflow: t.overflow,
+                id,
             });
         }
         // Most lines that occur once or twice are missing by chance.
@@ -1016,19 +1119,9 @@ impl Analyzer {
             t.score = t.score.min(worst - 0.01);
         }
         templates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.first_line.cmp(&b.first_line)));
-        let (mut files, mut incidents) = (Vec::new(), Vec::new());
-        if several && !is_diff {
-            let kinds: Vec<Kind> = templates
-                .iter()
-                .map(|t| Kind {
-                    error: t.level >= Level::Error && !t.overflow,
-                    seen: t.first_seen.zip(t.last_seen),
-                    files: &t.files,
-                })
-                .collect();
-            incidents = files::incidents(&self.files, &kinds);
-            files = self.files.iter().map(FileStats::report).collect();
-        }
+        let mut place = std::collections::HashMap::new();
+        templates.iter().enumerate().for_each(|(i, t)| _ = place.insert(t.id, i));
+        incidents.iter_mut().for_each(|i| i.shared = i.shared.iter().filter_map(|t| place.get(t).copied()).collect());
         Report {
             lines: self.lines,
             bytes: self.bytes,

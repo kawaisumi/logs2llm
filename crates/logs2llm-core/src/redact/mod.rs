@@ -832,7 +832,7 @@ fn wordy(b: u8) -> bool {
 fn at_word_start(s: &[u8], i: usize) -> bool {
     match s[i] {
         b'-' => s[i..].starts_with(b"-----") || i > 0 && matches!(s[i - 1], b' ' | b'"' | b'\''),
-        b'%' => s[i..].starts_with(b"%40"),
+        b'%' => [&b"%40"[..], b"%3D", b"%3d", b"%22", b"%3A", b"%3a"].iter().any(|e| s[i..].starts_with(e)),
         b':' => s[i..].starts_with(b"://"),
         b'@' => true,
         0x80.. => s[i] >= 0xC0,
@@ -852,7 +852,9 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
         }
         b':' => return url_credentials(s, i, runs),
         b'@' => return dsn(s, i).or_else(|| email(s, i, 1, copied)),
-        b'%' => return email(s, i, 3, copied),
+        b'%' if s[i..].starts_with(b"%40") => return email(s, i, 3, copied),
+        // "param%3Dx": the value begins behind the sign.
+        b'%' => return random_blob(s, i + 3).map(|end| (i + 3, end, REDACTED)),
         _ => {}
     }
     if let Some(end) = known_prefix(s, i).or_else(|| bot_token(s, i)) {
@@ -1128,8 +1130,57 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
     if secret {
         value_after(s, lead, end, key)
     } else {
-        None
+        random_value(s, end, key)
     }
+}
+
+/// Names that hold a key, a signature or encrypted data, or something harmless: `key: user:42`, `sign=-1`.
+/// What they hold decides, so the value has to look random.
+fn may_be_secret(key: &[u8]) -> bool {
+    let end = &key[key.len().saturating_sub(40)..].to_ascii_lowercase()[..];
+    let has = |words: &[&[u8]]| words.iter().any(|w| memchr::memmem::find(end, w).is_some());
+    // Made of other data, to find it again.
+    let lookup =
+        || has(&[b"cache", b"idempot", b"dedup", b"partition", b"primary", b"foreign", b"sort", b"rout", b"public"]);
+    let one = end.strip_suffix(b"s").unwrap_or(end);
+    (one.ends_with(b"key") || one.ends_with(b"sign")) && !lookup() || has(&[b"encrypt", b"cipher"])
+}
+
+/// The value of a name that [`may_be_secret`], on the same line and close to it.
+fn random_value(s: &[u8], key_end: usize, key: &[u8]) -> Option<(usize, usize)> {
+    if !may_be_secret(key) {
+        return None;
+    }
+    let (mut j, mut separated) = (key_end, false);
+    let encoded: [&[u8]; 4] = [b"%22", b"%27", b"%3A", b"%3D"];
+    while j < key_end + 24 {
+        match s.get(j)? {
+            b'=' | b':' | b'>' => separated = true,
+            b'"' | b'\'' | b'`' | b'\\' | b']' | b' ' | b'\t' | b'[' => {}
+            b'%' => {
+                let sign = encoded.iter().position(|e| s[j..].len() > 3 && s[j..j + 3].eq_ignore_ascii_case(e))?;
+                separated |= sign > 1;
+                j += 2;
+            }
+            _ => break,
+        }
+        j += 1;
+    }
+    if !separated {
+        return None;
+    }
+    let rest = &s[j..];
+    let hex = rest.iter().take(LOOK).take_while(|b| b.is_ascii_hexdigit()).count();
+    let run = rest.iter().take(LOOK).take_while(|b| b.is_ascii_alphanumeric()).count();
+    let random = if hex == run && run >= 32 {
+        rest[..run].iter().any(u8::is_ascii_digit) && rest[..run].iter().any(u8::is_ascii_alphabetic)
+    } else {
+        run >= 16
+            && rest[..run].iter().any(u8::is_ascii_digit)
+            && is_mixed(&rest[..run])
+            && !reads_as_words(&rest[..run])
+    };
+    random.then(|| (j, j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count()))
 }
 
 /// `"auth":"x"` of Docker, `_auth=x` of npm, `AUTH PLAIN x` of SMTP and
@@ -1636,7 +1687,7 @@ pub fn explains(line: &[u8]) -> bool {
 
 fn stack_frame(line: &[u8]) -> bool {
     let line = line.trim_ascii_start();
-    [&b"at "[..], b"File \"", b"Caused by", b"... "].iter().any(|p| line.starts_with(p))
+    [&b"at "[..], b"File \"", b"Caused by", b"... ", b"stack traceback:"].iter().any(|p| line.starts_with(p))
 }
 
 enum Below {
@@ -2064,14 +2115,61 @@ fn card(s: &[u8], i: usize) -> Option<usize> {
     (sum % 10 == 0).then_some(j)
 }
 
-/// A long run that mixes upper case, lower case and digits like random base64.
+/// The end of a run that is long and mixed like random base64. A shorter one has to be padded like base64, too.
 fn random_blob(s: &[u8], i: usize) -> Option<usize> {
-    let inside = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-');
-    let run = s[i..].iter().take(LOOK).take_while(|b| inside(b)).count();
-    if run < 28 {
+    let mut run = [0u8; LOOK];
+    let (mut n, mut end) = (0, i);
+    while let Some((len, b)) = base64_sign(&s[end..]).filter(|x| x.1 != b'=') {
+        if n == LOOK {
+            break;
+        }
+        run[n] = b;
+        n += 1;
+        end += len;
+    }
+    let run = &run[..n];
+    if n < 18 || !is_mixed(run) {
         return None;
     }
-    let r = &s[i..i + run];
+    // The rest of a long one.
+    while let Some((len, _)) = base64_sign(&s[end..]).filter(|x| x.1 != b'=') {
+        end += len;
+    }
+    let (mut to, mut signs) = (end, 0);
+    while let Some((len, _)) = base64_sign(&s[to..]).filter(|x| x.1 == b'=') {
+        to += len;
+        signs += 1;
+    }
+    // In `name=x` the sign is no padding.
+    let padded = signs > 0 && base64_sign(&s[to..]).is_none();
+    let short = n < 28 && !(padded && signs < 3 && (n + signs) % 4 == 0);
+    (!short && (padded || !reads_as_words(run))).then_some(if padded { to } else { end })
+}
+
+/// Signs of base64 as JSON and URLs write them. A URL inside a URL is encoded twice.
+const SIGNS: &[(&[u8], u8)] = &[
+    (b"\\/", b'/'),
+    (b"%2f", b'/'),
+    (b"%2b", b'+'),
+    (b"%3d", b'='),
+    (b"%252f", b'/'),
+    (b"%252b", b'+'),
+    (b"%253d", b'='),
+];
+
+/// The base64 digit or sign at the start of `s`, and its length.
+fn base64_sign(s: &[u8]) -> Option<(usize, u8)> {
+    match *s.first()? {
+        b if b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-') => Some((1, b)),
+        b'\\' | b'%' => {
+            let is = |sign: &&(&[u8], u8)| s.get(..sign.0.len()).is_some_and(|t| t.eq_ignore_ascii_case(sign.0));
+            SIGNS.iter().find(is).map(|sign| (sign.0.len(), sign.1))
+        }
+        _ => None,
+    }
+}
+
+fn is_mixed(run: &[u8]) -> bool {
     let class = |b: u8| match b {
         b'0'..=b'9' => 0,
         b'A'..=b'Z' => 1,
@@ -2079,13 +2177,48 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
         _ => 3,
     };
     let mut count = [0usize; 4];
-    let mut changes = 0;
-    for (k, &b) in r.iter().enumerate() {
-        count[class(b)] += 1;
-        changes += usize::from(k > 0 && class(b) != class(r[k - 1]));
+    run.iter().for_each(|&b| count[class(b)] += 1);
+    let changes = run.windows(2).filter(|w| class(w[0]) != class(w[1])).count();
+    let long = run.len() >= 28;
+    let least = if long { 4 } else { 2 };
+    (!long || count[0] >= 1) && count[1] >= least && count[2] >= least && changes * 3 >= run.len()
+}
+
+const SHORT_WORDS: &[&[u8]] = &[b"By", b"Of", b"Or", b"In", b"At", b"To", b"On", b"Is", b"Id", b"No"];
+
+/// Names and paths such as `Order/v4/GetInvoicesForSelectedDateRange` are mixed, too, but each of their
+/// capitals begins a word or belongs to an abbreviation. Of random
+/// text, one in a thousand looks like that, see `masking_grid.rs::random_values_without_a_secret_name`.
+fn reads_as_words(run: &[u8]) -> bool {
+    let mut long = 0;
+    for part in run.split(|b| matches!(b, b'/' | b'_' | b'-' | b'+')) {
+        let mut rest = match part {
+            [b'v' | b'V', version @ ..] if version.iter().all(u8::is_ascii_digit) => &[],
+            _ => part,
+        };
+        while !rest.is_empty() {
+            let count = |s: &[u8], f: fn(&u8) -> bool| s.iter().take_while(|b| f(b)).count();
+            let (digits, capitals) = (count(rest, u8::is_ascii_digit), count(rest, u8::is_ascii_uppercase));
+            let small = count(&rest[capitals..], u8::is_ascii_lowercase);
+            // At the end of what was looked at, a word may be cut off.
+            let last = rest.len() == capitals + small && run.ends_with(part);
+            let fits = match (digits, capitals, small) {
+                (1..=4, _, _) => true,
+                (0, 0..=5, 2..) => true,
+                (0, 2..=5, 0) => true,
+                (0, 1.., 1) => SHORT_WORDS.contains(&&rest[capitals - 1..capitals + 1]) || capitals == 1 && last,
+                (0, 1, 0) => last,
+                _ => false,
+            };
+            if !fits {
+                return false;
+            }
+            let word = small + capitals.min(1);
+            long += if word >= 3 { word } else { 0 };
+            rest = &rest[digits.max(capitals + small)..];
+        }
     }
-    let mixed = count[0] >= 1 && count[1] >= 4 && count[2] >= 4 && changes * 3 >= run;
-    mixed.then(|| i + s[i..].iter().take_while(|b| inside(b)).count())
+    long * 5 >= run.len() * 3
 }
 
 #[cfg(test)]
@@ -2185,6 +2318,18 @@ mod tests {
             "PASS src/auth/login2.spec.ts (5.12 s)",
             "pass: 1204, fail: 3",
             "pass=1204 failed=3",
+            "Error: ACME /Order/v4/GetInvoicesForSelectedDateRange failed",
+            "GET /api/v2/GetOrderHistoryByIDForUser2/list 404",
+            "POST /Gateway/v3/QueryBetRecordByUserIdAndTime 500",
+            "at com/acme/web/http2/HttpServerRequestHandlerImpl2",
+            "cache_key=0123456789abcdef0123456789abcdef",
+            "key: UserProfile2Cache5Entry",
+            "key=uploads/2026/05/report.pdf",
+            "{\"key\":\"user:42\",\"sign\":-1}",
+            "key=00000000000000000000000000000042",
+            "hex dump 0123456789abcdef0123456789abcdef",
+            "retryCount2Value= 5",
+            "GET /a%3Db%2Fc%3D1",
         ] {
             assert_eq!(r(s), s);
         }

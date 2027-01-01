@@ -114,3 +114,15 @@ Name the test in the rule. Each rule below came from a real bug.
     `files.rs::the_time_between_two_files_is_no_pause`, `a_gap_between_two_files_is_named`,
     `files_that_fail_all_the_time_are_not_forgotten`, `a_large_file_does_not_hide_a_small_one`,
     `inputs_without_names_are_one_log`, `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.
+26. **One event in two files is one event.** Process managers and loggers write errors to a file of their own and to the one with
+    everything. What proves a copy is the text at the same second, in varied moments, not equal counts and not a name: several
+    machines with the same problem are no copies, and an error that only the copy has still counts. Tests:
+    `files.rs::errors_in_two_files_count_once`, `machines_with_the_same_problem_are_no_copies`.
+27. **What comes back did not begin.** A burst that is no higher than an earlier one is not the moment when errors began, and a small one
+    does not stand for the outage that follows. Test ranking with everything real logs have at once: steady errors, a job that
+    fails every few hours, copies, hundreds of rare messages, and then the outage. Each part alone passed while the whole folder
+    named the wrong moment. Tests: `files.rs::an_outage_is_not_hidden_by_what_fails_every_day`,
+    `changes_and_warnings_are_named_among_rare_messages`.
+28. **A random value needs no secret name.** Base64 under any name and hexadecimal under `key` reached a report from real logs. New
+    encodings (`\/`, `%2F`, `%252F`) go into `masking_grid.rs::random_values_without_a_secret_name`, the closest harmless text, such as
+    paths of an API, into `redact::tests::useful_text_survives`.

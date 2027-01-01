@@ -461,6 +461,7 @@ pub fn parse<'a>(line: &'a [u8], year: &mut i32) -> Header<'a> {
     while matches!(line.get(msg), Some(b' ' | b'\t')) {
         msg += 1;
     }
+    let level = level.or_else(|| ts.and_then(|_| level_behind_brackets(&line[msg..])));
     let level = level.or_else(|| tool_level(&line[msg..])).or_else(|| late_level(line).filter(|_| ts.is_none()));
     Header { ts, zoned, level: level.unwrap_or_else(|| infer(&line[msg..])), msg, access, host }
 }
@@ -477,6 +478,30 @@ fn module_level(s: &[u8]) -> Option<(Level, usize)> {
     let colon = memchr::memchr(b':', &s[..end])?;
     let named = s[..colon].iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
     Level::from_word(&s[colon + 1..end]).filter(|_| named).map(|l| (l, end))
+}
+
+/// The level behind up to three parts in brackets, such as a process or a thread:
+/// `[9001]:[INFO] x`, `[main] INFO x`. They stay in the message.
+fn level_behind_brackets(msg: &[u8]) -> Option<Level> {
+    let mut s = &msg[..msg.len().min(160)];
+    for before in 0..4 {
+        let Some(inner) = s.strip_prefix(b"[") else {
+            let n = word_len(s);
+            let word = &s[..n];
+            let ends =
+                matches!(s.get(n), Some(b' ' | b':' | b'\t')) && n > 3 && word.iter().all(u8::is_ascii_uppercase);
+            return Level::from_word(word).filter(|_| before > 0 && ends);
+        };
+        let end = inner.iter().take(48).position(|b| matches!(b, b']' | b'['))?;
+        if inner[end] == b'[' {
+            return None;
+        }
+        if let Some(level) = Level::from_word(inner[..end].trim_ascii()) {
+            return Some(level);
+        }
+        s = inner[end + 1..].strip_prefix(b":").unwrap_or(&inner[end + 1..]).trim_ascii_start();
+    }
+    None
 }
 
 /// The level behind numbers that may be a time in a form that is not known, such as

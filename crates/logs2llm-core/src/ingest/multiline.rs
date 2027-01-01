@@ -784,6 +784,8 @@ fn strong_frame(rest: &[u8]) -> Option<Trace> {
         b'C' if s.starts_with(b"Caused by: ") => Some(Trace::Generic),
         b'S' if s.starts_with(b"Suppressed: ") && indented => Some(Trace::Generic),
         b'S' if s == b"Stack trace:" => Some(Trace::Generic),
+        // Lua
+        b's' if s.starts_with(b"stack traceback:") => Some(Trace::Generic),
         b'.' if indented && s.starts_with(b"... ") => Some(Trace::Generic),
         b'#' if s.len() > 3 && s[1].is_ascii_digit() => {
             let n = 1 + s[1..].iter().take_while(|b| b.is_ascii_digit()).count();

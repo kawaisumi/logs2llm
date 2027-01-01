@@ -5,6 +5,7 @@ mod inputs;
 use crate::budget::{plan_with_bulk, Detail, HeuristicCounter, TokenCounter};
 use crate::diff::Change;
 use crate::ingest::time;
+use crate::ranker::is_change;
 use crate::slots::show_number;
 use crate::stack::{cause, clip, fold};
 use crate::{ExcerptLine, FieldReport, Level, Report, Shift, TemplateReport, Zone};
@@ -123,7 +124,7 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
 struct LeftOut<'a> {
     templates: usize,
     events: u64,
-    /// Kinds of errors among them.
+    /// Kinds of errors and warnings among them.
     errors: Vec<(Level, usize)>,
     /// The percentage of the events that the report tells about, when it is not all of them.
     covered: Option<f64>,
@@ -181,13 +182,32 @@ impl Renderer<'_> {
         (all, important)
     }
 
-    /// Positions in `order` of what makes up at least 5% of the log each, the most frequent first.
+    /// Positions in `order` of what makes up at least 5% of the log each, the most frequent first,
+    /// then of the most frequent warning and of what most processes reported once.
     fn bulk(&self, order: &[usize]) -> Vec<usize> {
         let r = self.report;
         let count = |&i: &usize| r.templates[order[i]].count;
         let large = |i: &usize| count(i) * 20 >= r.events && !r.templates[order[*i]].overflow;
         let mut bulk: Vec<usize> = (0..order.len()).filter(|i| !r.is_diff && large(i)).collect();
         bulk.sort_by_key(|i| std::cmp::Reverse(count(i)));
+        if r.is_diff {
+            return bulk;
+        }
+        // Rare INFO messages can rank above a warning that was there all day, which is no reason to keep it from the reader.
+        let t = |i: &usize| &r.templates[order[*i]];
+        let warning = (0..order.len()).filter(|i| t(i).level == Level::Warn && !t(i).overflow).max_by_key(count);
+        // What many processes report once at the same time is a deployment, a restart or a new setting.
+        let once = |i: &usize| {
+            let (t, short) = (t(i), |(a, b)| b - a <= 600_000);
+            let few = t.files.len() > 2 && t.count <= 2 * t.files.len() as u64;
+            t.level < Level::Warn && few && t.first_seen.zip(t.last_seen).is_some_and(short)
+        };
+        let change = (0..order.len()).filter(once).max_by_key(|i| (is_change(&t(i).template), t(i).files.len()));
+        for i in [warning, change].into_iter().flatten() {
+            if !bulk.contains(&i) {
+                bulk.push(i);
+            }
+        }
         bulk
     }
 
@@ -294,7 +314,7 @@ impl Renderer<'_> {
         let mut all: Vec<&TemplateReport> = r.templates.iter().zip(hidden).filter(|x| *x.1).map(|x| x.0).collect();
         let events: u64 = all.iter().map(|t| t.count).sum();
         let kinds = |level| (level, all.iter().filter(|t| t.level == level).count());
-        let errors = [Level::Fatal, Level::Error].map(kinds).into_iter().filter(|x| x.1 > 0).collect();
+        let errors = [Level::Fatal, Level::Error, Level::Warn].map(kinds).into_iter().filter(|x| x.1 > 0).collect();
         // A diff lists what changed, which says nothing about the share of the log.
         let total: u64 = r.templates.iter().map(|t| t.count).sum();
         // The line for everything over the limit of templates counts messages without telling them.
@@ -302,9 +322,19 @@ impl Renderer<'_> {
         let covered = (!r.is_diff && total > 0 && events + nameless > 0)
             .then(|| (total - events - nameless) as f64 * 100.0 / total as f64);
         let templates = all.len();
-        all.retain(|t| !r.is_diff && self.options.max_tokens >= 2000 && t.count >= 10 && t.count * 200 >= total);
+        all.retain(|t| {
+            !r.is_diff
+                && self.options.max_tokens >= 2000
+                && (t.count >= 10 && t.count * 200 >= total || t.level >= Level::Warn && t.count >= 100)
+        });
         all.sort_by_key(|t| std::cmp::Reverse(t.count));
-        all.truncate(3);
+        // Of routine messages the log has more, so two places are for warnings and errors.
+        let (mut severe, mut routine): (Vec<_>, Vec<_>) = all.into_iter().partition(|t| t.level >= Level::Warn);
+        severe.sort_by_key(|t| t.level < Level::Error);
+        routine.truncate(2);
+        severe.truncate(4 - routine.len());
+        severe.extend(routine);
+        let all = severe;
         LeftOut { templates, events, errors, covered, largest: all }
     }
 

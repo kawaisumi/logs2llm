@@ -108,6 +108,8 @@ fn units(body: &str) -> Vec<Unit<'_>> {
             Kind::Frame { library: false }
         } else if s.starts_with("at ") || s.starts_with("from ") && indented || s.starts_with('#') {
             Kind::Frame { library: false }
+        } else if indented && lua_frame(s) {
+            Kind::Frame { library: s.starts_with("[C]:") }
         } else if !indented && s.ends_with(')') || s.starts_with("created by ") {
             if let Some(next) = lines.next_if(|n| n.starts_with('\t')) {
                 taken.push(next);
@@ -133,6 +135,14 @@ fn units(body: &str) -> Vec<Unit<'_>> {
         }
     }
     out
+}
+
+/// `./service/wallet.lua:120: in function 'refund'`, `[C]: in ?`
+fn lua_frame(s: &str) -> bool {
+    let near = clip(s, 300);
+    near.split_once(": in ").is_some_and(|(at, _)| {
+        at == "[C]" || at.rsplit_once(':').is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Whether a single line is a stack frame of a runtime or framework.
