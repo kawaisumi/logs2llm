@@ -19,6 +19,9 @@ const NAMES: &[&str] = &[
     "API-KEY",
     "access_key",
     "client_secret",
+    // As long and as mixed as a random value.
+    "x509V3TlsKeyStoreP12FilePassword",
+    "cluster-A1b2C3d4E5f6G7h8-admin-password",
     "authToken",
     "private_key",
     "passphrase",
@@ -812,6 +815,57 @@ fn time_grows_linearly() {
     let jobs: Vec<(&str, &String)> = places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).collect();
     let more = [places[0], places[2]].into_iter().flat_map(|p| named.iter().map(move |u| (p, u)));
     let jobs: Vec<_> = jobs.into_iter().chain(more).step_by(step).collect();
+    // Fixed lists missed twice what a few random pieces in a row find at once. Without a space, because that is
+    // where one search ends in the middle of what the next one reads. `LOGS2LLM_SEED` looks elsewhere.
+    let seed = std::env::var("LOGS2LLM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut dice = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let signs = [
+        "\n", "\n  ", "=", "==", "=\"", "='", ":", "://", "/", "%3D", "%3D%3D", "%2F", "%22", "&", "?", ",", ";", "@",
+        "-", "--", "_", ".", "+", "{", "[", "(", "<", ">", "|", "\\", "\\\"", "\\n", "$", "#", "\"", "'", " ", "=\"a ",
+        ": [",
+    ];
+    let fill_in = [
+        "0123456789abcdefAB",
+        "GetOrderHistory",
+        "1234",
+        "Aa",
+        "x",
+        "http",
+        "user",
+        "name",
+        "value",
+        "Bearer",
+        "eyJ",
+        "aGVsbG8gd29ybGQ",
+        "deadbeef01",
+        "Id",
+        "the",
+        "\u{e9}",
+        "AKIA",
+        "sk-",
+        "ERROR",
+        "null",
+    ];
+    let random = |_| {
+        let mut unit = String::new();
+        for _ in 0..2 + dice(6) {
+            unit += match dice(5) {
+                0 | 1 => signs[dice(signs.len())],
+                2 => NAMES[dice(NAMES.len())],
+                3 => kinds[dice(kinds.len())],
+                _ => fill_in[dice(fill_in.len())],
+            };
+        }
+        unit
+    };
+    let random: Vec<String> = (0..if cfg!(debug_assertions) { 300 } else { 2500 }).map(random).collect();
+    let jobs: Vec<(&str, &String)> = jobs.into_iter().chain(random.iter().map(|u| (places[0], u))).collect();
     let n = jobs.len();
     let queue = std::sync::Mutex::new(jobs);
     let slow = std::sync::Mutex::new(Vec::new());

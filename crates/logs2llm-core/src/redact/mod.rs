@@ -854,7 +854,13 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
         b'@' => return dsn(s, i).or_else(|| email(s, i, 1, copied)),
         b'%' if s[i..].starts_with(b"%40") => return email(s, i, 3, copied),
         // "param%3Dx": the value begins behind the sign.
-        b'%' => return random_blob(s, i + 3).map(|end| (i + 3, end, REDACTED)),
+        b'%' => {
+            let blob = random_blob(s, i + 3)?;
+            // "%22param%22%3A%22x": a long name can look random, too.
+            let hit = keyed_value(s, i + 1, runs).map(|(start, end)| name_or_value(s, i + 3, start, end));
+            let (start, end) = hit.unwrap_or((i + 3, blob));
+            return Some((start, end, REDACTED));
+        }
         _ => {}
     }
     if let Some(end) = known_prefix(s, i).or_else(|| bot_token(s, i)) {
@@ -869,12 +875,7 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
     let first = signs == 16 || signs == i || !wordy(s[i - signs - 1]);
     if first || s[i - 1] == b'-' && (i == 1 || !wordy(s[i - 2]) || s[i - 2] == b'-') {
         if let Some((start, end)) = keyed_value(s, i, runs) {
-            // "...8ePw== ok" is a value that happens to end like a name.
-            if start > i + 28 {
-                if let Some(blob) = random_blob(&s[..start], i).filter(|&e| e + 2 >= start) {
-                    return Some((i, blob, REDACTED));
-                }
-            }
+            let (start, end) = name_or_value(s, i, start, end);
             return Some((start, end, REDACTED));
         }
     }
@@ -884,6 +885,20 @@ fn find_at(s: &[u8], i: usize, copied: usize, runs: &mut Runs) -> Option<Hit> {
         }
     }
     random_blob(s, i).map(|end| (blob_start(s, i, copied), wrapped_end(s, i, end), REDACTED))
+}
+
+/// "...8ePw== ok" can be a value that ends like a name, or a name with its value. What was read is hidden whole:
+/// to give back a part would leak in one case, and read it again for every name.
+fn name_or_value(s: &[u8], i: usize, start: usize, end: usize) -> (usize, usize) {
+    if start <= i + 28 {
+        return (start, end);
+    }
+    let Some(blob) = random_blob(&s[..start], i).filter(|&e| e + 2 >= start) else { return (start, end) };
+    // Only what stands between two members, or a word too short for a password.
+    let next = &s[start..end];
+    let word = next.len() < 6 && s[..start].ends_with(b"== ") && next.iter().all(u8::is_ascii_lowercase);
+    let none = word || next.iter().all(|b| b",;)]} \t\"'".contains(b));
+    (i, if none { blob } else { end })
 }
 
 /// Base64 can begin with `+` or `/`, where no word starts. A slash after a space
@@ -1177,7 +1192,15 @@ fn random_value(s: &[u8], key_end: usize, key: &[u8]) -> Option<(usize, usize)> 
     } else {
         run >= 16 && is_mixed_key(&rest[..run]) && !reads_as_words(&rest[..run])
     };
-    random.then(|| (j, j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count()))
+    if !random {
+        return None;
+    }
+    // `<entry key="name">x</entry>`: a long name can look random, too.
+    let name = &rest[..rest.iter().take(LOOK).take_while(|b| wordy(**b)).count()];
+    if let Some((_, end)) = Some(name).filter(|n| is_secret_key(n)).and_then(|n| value_after(s, j, j + n.len(), n)) {
+        return Some((j, end));
+    }
+    Some((j, j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count()))
 }
 
 /// `"auth":"x"` of Docker, `_auth=x` of npm, `AUTH PLAIN x` of SMTP and
@@ -1482,7 +1505,8 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     }
     // "token: signature verification failed", "credentials: open /a: no such file"
     if separated && quote.is_none() && !lower.ends_with(b"phrase") && !lower.starts_with(b"pass") {
-        let word = &s[j..unquoted_end(s, j)];
+        // No further than such a word can be: a header that ends at a quote is not read to its end here.
+        let word = &s[j..j + s[j..].iter().take(LOOK).take_while(|b| b.is_ascii_alphabetic()).count()];
         let more = matches!(s[j + word.len()..], [b' ', b, ..] if b.is_ascii_lowercase() || b == b'/');
         if more && REASONS.contains(&word) {
             return None;
@@ -1492,7 +1516,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         let near = s[i.saturating_sub(200)..i].to_ascii_lowercase();
         near.contains(&b';') || [&b"uid"[..], b"user"].iter().any(|w| memchr::memmem::find(&near, w).is_some())
     };
-    if key == b"PWD" && !account() && is_directory(&s[j..unquoted_end(s, j)]) {
+    if key == b"PWD" && !account() && is_directory(s, j) {
         return None;
     }
     // Several words: "passphrase: correct horse", "password: the x".
@@ -1755,10 +1779,12 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
 }
 
 /// The shell's `PWD=/srv/app`. In a connection string more settings follow.
-fn is_directory(s: &[u8]) -> bool {
-    s.starts_with(b"/")
-        && s.iter().filter(|b| **b == b'/').count() > 1
-        && s.iter().all(|b| b.is_ascii_lowercase() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+fn is_directory(s: &[u8], from: usize) -> bool {
+    let path = |b: &u8| b.is_ascii_lowercase() || matches!(b, b'/' | b'-' | b'_' | b'.');
+    let end = from + s[from..].iter().take_while(|b| path(b)).count();
+    s[from..].starts_with(b"/")
+        && s[from..end].iter().filter(|b| **b == b'/').count() > 1
+        && (end == s.len() || s[end] <= b' ' || ends_here(s, end))
 }
 
 /// Whether "pass" is the verdict of a test runner. Each accepted form is one

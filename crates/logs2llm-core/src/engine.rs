@@ -916,18 +916,43 @@ impl Analyzer {
         if repeats.iter().all(|r| r.0.is_none()) {
             return left;
         }
+        // Events of a template that both inputs have.
+        let common = |all: &[(u32, u64)], i: usize, error: bool| {
+            let count = |file: usize| all.binary_search_by_key(&(file as u32), |f| f.0).map_or(0, |i| all[i].1);
+            let (of, warnings) = repeats[all[i].0 as usize];
+            of.filter(|_| error || warnings).map_or(0, |other| all[i].1.min(count(other)))
+        };
+        // The same text at another time is another event, so the minutes set a limit for all templates together.
+        // For errors and warnings of each input: the limit, the events to share it, those so far, what they took.
+        let mut shares = vec![[(0u64, 0u64, 0u64, 0u64); 2]; self.files.len()];
+        for (i, r) in repeats.iter().enumerate() {
+            if let Some(other) = r.0 {
+                let limit = |warnings| self.files[i].in_both(&self.files[other], warnings);
+                (shares[i][0].0, shares[i][1].0) = (limit(false), limit(true));
+            }
+        }
+        for (s, t) in self.stats.iter().zip(&self.drain.templates).filter(|x| x.1.level >= Level::Warn) {
+            let error = t.level >= Level::Error;
+            for (i, f) in s.files.iter().enumerate() {
+                shares[f.0 as usize][usize::from(!error)].1 += common(&s.files, i, error);
+            }
+        }
         for (id, (s, t)) in self.stats.iter_mut().zip(&self.drain.templates).enumerate() {
             let error = t.level >= Level::Error;
             if t.level < Level::Warn {
                 continue;
             }
             let all = s.files.clone();
-            let count = |file: usize| all.binary_search_by_key(&(file as u32), |f| f.0).map_or(0, |i| all[i].1);
             let mut twice = 0;
-            for f in &mut s.files {
+            for (i, f) in s.files.iter_mut().enumerate() {
                 // An error that only the copy has still counts.
-                let (of, warnings) = repeats[f.0 as usize];
-                let same = of.filter(|_| error || warnings).map_or(0, |other| f.1.min(count(other)));
+                let mut same = common(&all, i, error);
+                let (limit, sum, seen, took) = &mut shares[f.0 as usize][usize::from(!error)];
+                if *sum > *limit {
+                    *seen += same;
+                    same = (*seen as u128 * *limit as u128 / *sum as u128) as u64 - *took;
+                    *took += same;
+                }
                 f.1 -= same;
                 twice += same;
             }

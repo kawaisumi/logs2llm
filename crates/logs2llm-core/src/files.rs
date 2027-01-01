@@ -108,8 +108,10 @@ pub(crate) struct FileStats {
     early: u64,
     /// Minute, number of errors, and a hash of their texts and seconds that does not depend on the order.
     minutes: Vec<(i32, u32, u32)>,
-    /// A sample of the errors and of the warnings.
-    marks: [Marks; 2],
+    /// Minute and number of warnings.
+    warned: Vec<(i32, u32)>,
+    /// A sample of the errors, of the warnings and of everything else.
+    marks: [Marks; 3],
     /// Another input with the same errors, and whether the warnings are the same, too.
     pub repeats: Option<usize>,
     pub repeats_warnings: bool,
@@ -132,6 +134,7 @@ impl FileStats {
             counted: 0,
             early: 0,
             minutes: Vec::new(),
+            warned: Vec::new(),
             marks: Default::default(),
             repeats: None,
             repeats_warnings: false,
@@ -155,19 +158,39 @@ impl FileStats {
             }
             self.range = (self.range.0.min(ts), self.range.1.max(ts));
         }
+        let mix = |x: u64| (x ^ x >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let text = || crate::mask::hash_bytes(&head[..head.len().min(256)]);
         if level < Level::Warn {
+            // The second alone decides what is kept, so most texts are never read.
+            let second = ts.map(|ts| mix(mix(ts.div_euclid(1000) as u64)) & !0xff_ffff);
+            if let Some(second) = second.filter(|s| self.marks[2].limit.is_none_or(|l| *s < l)) {
+                self.marks[2].add(second | mix(text()) >> 40);
+            }
             return;
         }
         let mut look = 0;
         if let Some(ts) = ts {
-            let mix = |x: u64| (x ^ x >> 32).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-            let text = crate::mask::hash_bytes(&head[..head.len().min(256)]);
+            let text = text();
             let second = ts.div_euclid(1000);
             self.marks[usize::from(level == Level::Warn)].add(mix(mix(text.wrapping_add(second as u64))));
             look = (mix(text.wrapping_add(second.rem_euclid(60) as u64)) >> 32) as u32;
         }
         if level < Level::Error {
             self.warnings += 1;
+            let Some(minute) = ts.map(|ts| ts.div_euclid(MINUTE) as i32) else { return };
+            let at = match self.warned.last() {
+                Some(l) if l.0 == minute => Ok(self.warned.len() - 1),
+                Some(l) if l.0 > minute => self.warned.binary_search_by_key(&minute, |m| m.0),
+                _ => Err(self.warned.len()),
+            };
+            match at {
+                Ok(i) => self.warned[i].1 = self.warned[i].1.saturating_add(1),
+                Err(_) if self.warned.len() >= MAX_MINUTES || *all >= MAX_ALL_MINUTES => {}
+                Err(i) => {
+                    self.warned.insert(i, (minute, 1));
+                    *all += 1;
+                }
+            }
             return;
         }
         self.errors += 1;
@@ -233,6 +256,22 @@ impl FileStats {
         }
     }
 
+    /// How many errors or warnings can be in both inputs: in each minute no more than either has.
+    pub fn in_both(&self, other: &FileStats, warnings: bool) -> u64 {
+        let of = |f: &FileStats| -> (Vec<(i32, u32)>, u64) {
+            let (minutes, all) = match warnings {
+                true => (f.warned.clone(), f.warnings),
+                false => (f.minutes.iter().map(|m| (m.0, m.1)).collect(), f.errors),
+            };
+            let timed: u64 = minutes.iter().map(|m| m.1 as u64).sum();
+            (minutes, all.saturating_sub(timed))
+        };
+        let ((mine, rest), (theirs, others)) = (of(self), of(other));
+        let same = |m: &(i32, u32)| theirs.binary_search_by_key(&m.0, |t| t.0).map_or(0, |i| theirs[i].1.min(m.1));
+        // Those without a time, or whose minute was not remembered.
+        mine.iter().map(|m| same(m) as u64).sum::<u64>() + rest.min(others)
+    }
+
     fn minutes_between(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, u32)> + '_ {
         let at = self.minutes.partition_point(|m| (m.0 as i64 + 1) * MINUTE <= from);
         self.minutes[at..].iter().map(|m| (m.0 as i64 * MINUTE, m.1)).take_while(move |m| m.0 < to)
@@ -246,6 +285,13 @@ impl FileStats {
     /// The first minute with at least `n` errors.
     pub fn first_between(&self, from: i64, to: i64, n: u32) -> Option<i64> {
         self.minutes_between(from, to).find(|m| m.1 >= n).map(|m| m.0)
+    }
+
+    /// Events below error that are not in `other`.
+    fn own(&self, other: &FileStats) -> u64 {
+        let plain = self.events - self.errors - self.warnings;
+        let own = |part: usize, n: u64| if self.marks[part].within(&other.marks[part]) { 0 } else { n };
+        own(1, self.warnings) + own(2, plain)
     }
 
     /// Whether events of this input lie on both sides.
@@ -426,7 +472,7 @@ pub(crate) fn find_repeats(files: &mut [FileStats]) {
         probes(&files[i]).into_iter().for_each(|m| _ = holders.entry(m).or_default());
     }
     for &i in &order {
-        for m in files[i].marks.iter().flat_map(|m| &m.kept) {
+        for m in files[i].marks[..2].iter().flat_map(|m| &m.kept) {
             if let Some(h) = holders.get_mut(m).filter(|h| h.len() < 8) {
                 h.push(i);
             }
@@ -462,6 +508,8 @@ fn is_copy(f: &FileStats, other: &FileStats) -> bool {
     let sparse = !f.minutes.is_empty() && f.errors <= 6 * f.minutes.len() as u64;
     match siblings(&f.name, &other.name) {
         Siblings::Streams => return true,
+        // Without such names, a copy has next to nothing of its own. Two machines each have their usual messages.
+        _ if f.own(other) * 20 > f.events => return false,
         Siblings::Stream if sparse => return true,
         _ => {}
     }

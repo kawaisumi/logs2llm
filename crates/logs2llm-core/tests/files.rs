@@ -726,3 +726,55 @@ fn services_that_miss_the_same_backend_are_no_copies() {
         }
     }
 }
+
+/// Two machines poll one backend each second. It fails ten times for a while, or a numbered job fails on both: the same
+/// texts at the same seconds, in minutes that are not alike. What else they log is their own.
+#[test]
+fn machines_with_messages_of_their_own_are_no_copies() {
+    use logs2llm_core::Level;
+    let line = |s: usize, l: &str, t: &str| (s, format!("{}Z {l} {t}\n", at(s)));
+    let blips: Vec<_> = (0..10)
+        .flat_map(|b| (0..5 + b * 37 % 41).map(move |k| b * 7919 + 3 + k))
+        .map(|s| line(s, "ERROR", "health check of 192.0.2.5 failed"))
+        .collect();
+    let job: Vec<_> = (0..21).map(|h| line(h * 900, "ERROR", &format!("backup {h} failed"))).collect();
+    let own = |host: usize, level: &str| -> Vec<_> {
+        (0..2000).map(|i| line((i * 7919 + host * 13) % 86_000, level, &format!("request {}", i * 31 + host))).collect()
+    };
+    for errors in [&blips, &job] {
+        for names in [["pod-1.log", "pod-2.log"], ["web1/app.log", "web2/app.log"], ["err.log", "payments.log"]] {
+            for level_of_others in ["INFO", "WARN"] {
+                let files = [0, 1].map(|h| (names[h].into(), join([&own(h, level_of_others)[..], errors].concat())));
+                let r = report(&files);
+                assert!(r.files.iter().all(|f| f.repeats.is_none()), "{names:?} {level_of_others}");
+                assert_eq!(level(&r, Level::Error) as usize, 2 * errors.len());
+            }
+        }
+        // All of it in both is a copy, whatever the names are.
+        let all = join([&own(0, "INFO")[..], errors].concat());
+        let r = report(&[("a7.log".into(), all.clone()), ("mirror.log".into(), all)]);
+        assert_eq!(level(&r, Level::Error) as usize, errors.len());
+    }
+}
+
+/// The text alone does not make two events one: a burst that only the copy has counts, for errors and for warnings.
+#[test]
+fn a_burst_that_only_the_copy_has_counts() {
+    use logs2llm_core::Level;
+    for name in ["ERROR", "WARN"] {
+        let line = |s: usize, t: &str| (s, format!("{}Z {name} {t}\n", at(s)));
+        let both: Vec<_> = (0..20).map(|i| line(100 + i * 60, "connect ECONNREFUSED 192.0.2.5:5432")).collect();
+        let later: Vec<_> = (0..1000).map(|i| line(9000 + i * 3, "connect ECONNREFUSED 192.0.2.5:5432")).collect();
+        let burst: Vec<_> = (0..900).map(|_| line(5000, "connect ECONNREFUSED 192.0.2.5:5432")).collect();
+        let other: Vec<_> = (0..300).map(|i| line(40_000 + i * 7, &format!("customer {i} rejected"))).collect();
+        let r = report(&[
+            ("x.log".into(), join([&service("x", "Z")[..], &both, &later, &other].concat())),
+            ("x-err.log".into(), join([&both[..], &burst, &other].concat())),
+        ]);
+        assert_eq!(r.files[1].repeats, Some(0));
+        let n = level(&r, if name == "ERROR" { Level::Error } else { Level::Warn });
+        assert_eq!(n, 20 + 1000 + 900 + 300, "{name}");
+        assert_eq!(r.levels.iter().map(|l| l.1).sum::<u64>(), r.events);
+        assert!(r.templates.iter().all(|t| t.files.iter().map(|f| f.count).sum::<u64>() == t.count));
+    }
+}
