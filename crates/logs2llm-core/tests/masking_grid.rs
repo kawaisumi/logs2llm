@@ -678,6 +678,29 @@ fn random_values_without_a_secret_name() {
     assert!(leaks.len() < 8, "{} of 16000\n{}", leaks.len(), leaks[..leaks.len().min(20)].join("\n"));
     assert!(logs2llm_core::redact::redact(b"{\"data\":\"WDKPTQavRhzMNBxkqvwtrs==\"}").ends_with(b"REDACTED>\"}"));
 
+    // Shorter ones without padding need a name: one that says so, or a long one with `=`.
+    let url = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let named = ["session=V", "webhook=V", "license=V ok", "?a=1&auth_code=V&b", "ticket_number=V"];
+    let keyed = ["key=V", "sign=V", "{\"encrypt_data\":\"V\"}", "md5_key: V", "?sign=V&b=2"];
+    for (places, shortest) in [(named, 22), (keyed, 16)] {
+        for n in shortest..28 {
+            let (mut leaks, mut all) = (Vec::new(), 0);
+            for place in places {
+                for _ in 0..300 {
+                    let value: String = (0..n).map(|_| url[dice(64)] as char).collect();
+                    let text = place.replace('V', &value);
+                    let clean = logs2llm_core::redact::redact(text.as_bytes()).into_owned();
+                    all += 1;
+                    if value.as_bytes().windows(8).any(|w| clean.windows(8).any(|c| c == w)) {
+                        leaks.push(text);
+                    }
+                }
+            }
+            // Of 16 signs, one in twenty looks like a name.
+            assert!(leaks.len() * 16 < all, "{n}: {} of {all}\n{}", leaks.len(), leaks[..20].join("\n"));
+        }
+    }
+
     let hex = "0123456789abcdef0123456789abcdef";
     let values =
         [hex.to_string(), hex.to_uppercase(), hex.repeat(2), hex[6..14].repeat(5), "aB3dE5fG7hJ9kL1m".to_string()];
@@ -771,7 +794,20 @@ fn time_grows_linearly() {
         ["K=a, ", "K: a; ", "K=a\" ", "K: a b, ", "K: \"a ", "\"K: a ", "K: | # ", "K: the ", "K: null, ", "K: [a, "];
     let named = NAMES.iter().chain(&kinds).flat_map(|name| ends.iter().map(move |s| fill(s, name, "a")));
     let units = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ");
-    let units: Vec<String> = units.chain(pem).collect();
+    // Without a space: a run that is no secret, and looks like the start of one at every sign.
+    let solid = [
+        "/Id",
+        "/usr/share/Docs/Help",
+        "get_User_Name_",
+        "GetOrderHistoryByIDForUser2/list/",
+        "Aa",
+        "aB-",
+        "a/",
+        "/",
+        "A%2F",
+        "a=Ab",
+    ];
+    let units: Vec<String> = units.chain(pem).chain(solid.map(String::from)).collect();
     let named: Vec<String> = named.collect();
     let jobs: Vec<(&str, &String)> = places.iter().flat_map(|p| units.iter().map(move |u| (*p, u))).collect();
     let more = [places[0], places[2]].into_iter().flat_map(|p| named.iter().map(move |u| (p, u)));

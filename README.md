@@ -117,8 +117,9 @@ Other files: 24 without errors, 310522 events.
 - **Copies.** When one file holds all output and another only the errors (`app.log` and `app-error.log`, or `-out.log` and
   `-err.log` of a process manager), each error and warning counts once: `Errors and warnings that are in another file, too,
   count once. Copies: app-error.log (in app.log).` Files are copies when at least four of five errors have the same text at the
-  same second in both. If these look alike in every minute, as on two machines that miss the same backend, the names must say
-  it, too. Other messages are not compared and can count twice.
+  same second in both. Two machines that miss the same backend look alike, too, so the minutes must also differ from each other
+  and agree in the number of errors, or the names must say that one file holds the output and one the errors. Other messages are
+  not compared and can count twice.
 - **What was not compared** is named: files without times, without known levels, or whose times name no time zone while
   others do. Those are compared only with each other. Of a file that fails all the time, only the worst moments are compared.
 - **What is read.** Subfolders, too. Hidden files, links and binary files are left out, and the report says so. A file that cannot be read is

@@ -693,3 +693,36 @@ fn a_new_version_is_named_when_processes_share_a_file() {
         }
     }
 }
+
+/// Services that lose the same backend say the same at the same seconds, and one to three times in each.
+#[test]
+fn services_that_miss_the_same_backend_are_no_copies() {
+    use logs2llm_core::Level;
+    let pairs = [
+        ["api.log", "worker.log"],
+        ["web1/app.log", "web2/app.log"],
+        ["api-err.log", "api-worker.log"],
+        ["api-error.log", "web-error.log"],
+        ["api-1-out.log", "api-2-out.log"],
+    ];
+    for names in pairs {
+        for often in [1, 3] {
+            let mut total = 0;
+            let mut x = 7u64;
+            let files = names.map(|name| {
+                let mut log = service("shop", "Z");
+                for s in 50_000..50_600 {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let n = 1 + (x >> 40) as usize % often;
+                    total += n as u64;
+                    let line = format!("{}Z ERROR connect ECONNREFUSED 192.0.2.5:5432\n", at(s));
+                    log.extend((0..n).map(|_| (s, line.clone())));
+                }
+                (name.to_string(), join(log))
+            });
+            let r = report(&files);
+            assert_eq!(level(&r, Level::Error), total, "{names:?} {often}");
+            assert!(r.incidents.len() == 1 && r.incidents[0].members.len() == 2, "{names:?} {often}");
+        }
+    }
+}

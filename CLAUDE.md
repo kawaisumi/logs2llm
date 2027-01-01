@@ -78,7 +78,8 @@ Name the test in the rule. Each rule below came from a real bug.
     the list of slow inputs. Another was missed for five rounds, because only the name `token` was timed. Time is therefore checked
     by its growth, on one long line, for every notation of the grid in every place and for every kind of name with every end of a
     value (`kinds`, `ends`). A new place where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`.
-    Scanning back to the start of a line counts as work that grows (see rule 7).
+    Scanning back to the start of a line counts as work that grows (see rule 7). So does reading a run to its end and then deciding
+    that it is no secret: decide on the fixed window first. Runs without a space, such as `/Id/Id/Id`, are in `solid`.
 20. **Never say "nothing" about something that was not looked at.** A clean report is a claim: "no errors" for a log whose levels
     are unknown, "nothing changed" while traffic fell by 95%, an access log without its last fields. Recognize it, or say in the
     report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
@@ -118,7 +119,7 @@ Name the test in the rule. Each rule below came from a real bug.
     everything. What proves a copy is the text at the same second, in varied moments, not equal counts and not a name: several
     machines with the same problem are no copies, and an error that only the copy has still counts. Warnings are copied, too. Tests:
     `files.rs::errors_in_two_files_count_once`, `machines_with_the_same_problem_are_no_copies`,
-    `a_copy_can_hold_one_steady_kind_of_error`.
+    `a_copy_can_hold_one_steady_kind_of_error`, `services_that_miss_the_same_backend_are_no_copies`.
 27. **What comes back did not begin.** A burst that is no higher than an earlier one is not the moment when errors began, and a small one
     does not stand for the outage that follows. Test ranking with everything real logs have at once: steady errors, a job that
     fails every few hours, copies, hundreds of rare messages, and then the outage. Each part alone passed while the whole folder

@@ -1171,14 +1171,11 @@ fn random_value(s: &[u8], key_end: usize, key: &[u8]) -> Option<(usize, usize)> 
     }
     let rest = &s[j..];
     let hex = rest.iter().take(LOOK).take_while(|b| b.is_ascii_hexdigit()).count();
-    let run = rest.iter().take(LOOK).take_while(|b| b.is_ascii_alphanumeric()).count();
+    let run = rest.iter().take(LOOK).take_while(|b| b.is_ascii_alphanumeric() || b"+/_-".contains(b)).count();
     let random = if hex == run && run >= 32 {
         rest[..run].iter().any(u8::is_ascii_digit) && rest[..run].iter().any(u8::is_ascii_alphabetic)
     } else {
-        run >= 16
-            && rest[..run].iter().any(u8::is_ascii_digit)
-            && is_mixed(&rest[..run])
-            && !reads_as_words(&rest[..run])
+        run >= 16 && is_mixed_key(&rest[..run]) && !reads_as_words(&rest[..run])
     };
     random.then(|| (j, j + rest.iter().take_while(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(b)).count()))
 }
@@ -2128,7 +2125,11 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
         end += len;
     }
     let run = &run[..n];
-    if n < 18 || !run.iter().any(u8::is_ascii_uppercase) || !run.iter().any(u8::is_ascii_lowercase) {
+    if n < 16 || !run.iter().any(u8::is_ascii_uppercase) || !run.iter().any(u8::is_ascii_lowercase) {
+        return None;
+    }
+    // Decide before the end is known: the search begins again at the next sign, and may not read all of it each time.
+    if n == LOOK && (!is_mixed(run) || reads_as_words(run)) {
         return None;
     }
     // The rest of a long one.
@@ -2147,10 +2148,18 @@ fn random_blob(s: &[u8], i: usize) -> Option<usize> {
     let random = match padded && signs < 3 && whole {
         // Nothing else ends like this, except for a comparison: `someName== other`. One random value in thirty
         // changes too rarely between digits, capitals and small letters to be told from a name.
-        true => s.get(to) != Some(&b' ') || !reads_as_words(run),
-        false => n >= 28 && is_mixed(run) && (padded || !reads_as_words(run)),
+        true => n >= 18 && (s.get(to) != Some(&b' ') || !reads_as_words(run)),
+        false if n < 28 => named(s, i, n) && is_mixed_key(run) && !reads_as_words(run),
+        false => is_mixed(run) && (padded || !reads_as_words(run)),
     };
     random.then_some(if padded { to } else { end })
+}
+
+/// Whether the `n` signs at `i` are the value of `name=`, and as long as a random value together with it.
+fn named(s: &[u8], i: usize, n: usize) -> bool {
+    let Some(before) = s[..i].strip_suffix(b"=") else { return false };
+    let name = before.iter().rev().take(28).take_while(|b| b.is_ascii_alphanumeric() || b"_-".contains(b)).count();
+    name > 0 && name + 1 + n >= 28
 }
 
 /// How many signs other than letters and digits, up to three, base64 may have at the end of `s`.
@@ -2189,6 +2198,24 @@ fn base64_sign(s: &[u8]) -> Option<(usize, u8)> {
         }
         _ => None,
     }
+}
+
+/// Like [`is_mixed`], for a shorter value whose name makes it likely.
+fn is_mixed_key(run: &[u8]) -> bool {
+    let (mut count, mut changes, mut last) = ([0usize; 4], 0, 4);
+    for &b in run {
+        let class = match b {
+            b'0'..=b'9' => 0,
+            b'A'..=b'Z' => 1,
+            b'a'..=b'z' => 2,
+            _ => 3,
+        };
+        count[class] += 1;
+        changes += usize::from(class != last);
+        last = class;
+    }
+    let digits = count[0] >= 1 && changes * 4 >= run.len();
+    count[1] >= 2 && count[2] >= 2 && (digits || changes * 5 >= run.len() * 2)
 }
 
 fn is_mixed(run: &[u8]) -> bool {

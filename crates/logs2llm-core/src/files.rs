@@ -443,12 +443,9 @@ pub(crate) fn find_repeats(files: &mut [FileStats]) {
         let mut best: Vec<(usize, usize)> = hits.into_iter().collect();
         best.sort_by_key(|x| std::cmp::Reverse(x.1));
         let (mine, part) = (&files[i].marks, part(&files[i]));
-        // A job that fails every hour, or a backend that is missed every second, looks alike in each minute and on
-        // each machine. That proves nothing, unless the names say that one holds the output and one the errors.
-        let varied = files[i].minutes.iter().map(|m| m.2).collect::<BTreeSet<_>>().len() >= 5;
         let copied = best.iter().take(4).map(|x| x.0).find_map(|other| {
             let theirs = &files[other].marks;
-            let same = mine[part].within(&theirs[part]) && (varied || siblings(&files[i].name, &files[other].name));
+            let same = mine[part].within(&theirs[part]) && is_copy(&files[i], &files[other]);
             same.then(|| (other, mine[1].within(&theirs[1])))
         });
         if let Some((other, warnings)) = copied {
@@ -459,9 +456,31 @@ pub(crate) fn find_repeats(files: &mut [FileStats]) {
     }
 }
 
+/// Whether equal errors at equal seconds prove a copy. A job that fails every hour, or a backend that is missed
+/// every second, looks alike in each minute and on each machine.
+fn is_copy(f: &FileStats, other: &FileStats) -> bool {
+    let sparse = !f.minutes.is_empty() && f.errors <= 6 * f.minutes.len() as u64;
+    match siblings(&f.name, &other.name) {
+        Siblings::Streams => return true,
+        Siblings::Stream if sparse => return true,
+        _ => {}
+    }
+    // Minutes with the same texts at the same seconds, equally often, each in another way.
+    let equal = |m: &&(i32, u32, u32)| other.minutes.binary_search(m).is_ok();
+    f.minutes.iter().filter(equal).map(|m| m.2).collect::<BTreeSet<_>>().len() >= 5
+}
+
+enum Siblings {
+    /// The names say that one holds the output and one the errors.
+    Streams,
+    /// One of them is named after a stream, the other after something else.
+    Stream,
+    No,
+}
+
 /// `api-err.log` and `api-out.log`, `app.error.log` and `app.log`: the same but for one word, which is the
 /// name of a stream. `api-1.log` and `api-2.log` are two machines.
-fn siblings(a: &str, b: &str) -> bool {
+fn siblings(a: &str, b: &str) -> Siblings {
     const STREAMS: &[&str] = &["out", "err", "error", "errors", "stdout", "stderr", "output", "combined", "all"];
     let words = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(str::to_lowercase).collect()
@@ -471,8 +490,15 @@ fn siblings(a: &str, b: &str) -> bool {
     let after = a[before..].iter().rev().zip(b[before..].iter().rev()).take_while(|x| x.0 == x.1).count();
     let (a, b) = (&a[before..a.len() - after], &b[before..b.len() - after]);
     let stream = |w: &[String]| matches!(w, [w] if STREAMS.contains(&&w[..]));
-    let word = |w: &[String]| w.is_empty() || matches!(w, [w] if w.chars().all(char::is_alphabetic));
-    stream(a) && word(b) || stream(b) && word(a)
+    let word = |w: &[String]| matches!(w, [w] if w.chars().all(char::is_alphabetic));
+    match (stream(a), stream(b)) {
+        (true, true) => Siblings::Streams,
+        (true, false) if b.is_empty() => Siblings::Streams,
+        (false, true) if a.is_empty() => Siblings::Streams,
+        (true, false) if word(b) => Siblings::Stream,
+        (false, true) if word(a) => Siblings::Stream,
+        _ => Siblings::No,
+    }
 }
 
 /// Finds the moments when several inputs began to fail, most telling first.
