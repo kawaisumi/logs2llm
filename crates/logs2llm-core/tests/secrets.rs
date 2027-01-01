@@ -264,6 +264,33 @@ fn file_names_are_cleaned() {
     }
 }
 
+/// An error that several files have in common is quoted next to the time of their failure.
+#[test]
+fn secrets_in_common_failures_are_hidden() {
+    let mut leaks = Vec::new();
+    for (name, text, secret) in cases() {
+        let line = text.replacen("@@", &secret, 1);
+        let mut a = Analyzer::new(Config::default());
+        for file in ["a.log", "b.log", "c.log"] {
+            let at = |m: usize| format!("2026-05-01 {:02}:{:02}:00", m / 60, m % 60);
+            let mut log: String = (0..900).map(|m| format!("{} INFO tick\n", at(m))).collect();
+            log += &format!("{} ERROR {line}\n", at(900)).repeat(20);
+            log += &format!("{} INFO end\n", at(1400));
+            a.feed_named(log.as_bytes(), Side::Incident, file).unwrap();
+        }
+        let r = a.finish();
+        assert!(r.incidents.iter().any(|i| !i.shared.is_empty()), "{name}");
+        let mut out = format!("{r:?}");
+        for format in [Format::Markdown, Format::Text, Format::Json] {
+            out += &logs2llm_core::render(&r, &RenderOptions { format, ..Default::default() });
+        }
+        if secret.split([' ', '/', ':', '@']).filter(|p| p.len() >= 4).any(|p| out.contains(p)) {
+            leaks.push(name);
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:?}");
+}
+
 #[test]
 fn utf16_logs_are_redacted() {
     let log: Vec<u8> = "ERROR login password=LEAKzq failed\r\n".encode_utf16().flat_map(u16::to_le_bytes).collect();

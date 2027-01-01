@@ -1,0 +1,513 @@
+//! What is known about each input when there are several, and which of them
+//! began to fail at the same time.
+
+use crate::{Level, Zone};
+use std::collections::HashMap;
+
+const MINUTE: i64 = 60_000;
+/// Starts at most this many minutes apart belong together.
+const NEAR: i64 = 3;
+/// Minutes with errors that are remembered, for one input and for all.
+const MAX_MINUTES: usize = 50_000;
+const MAX_ALL_MINUTES: usize = 1_000_000;
+/// Pairs of template and input that are remembered.
+pub const MAX_PAIRS: usize = 500_000;
+/// Episodes of one input. What fails more often than this has no moment of its own.
+const MAX_EPISODES: usize = 500;
+/// Moments that are examined, those with the most inputs first.
+const MAX_MOMENTS: usize = 200;
+/// A coincidence this unlikely is worth reporting as more than that.
+const CHANCE: f64 = 0.01;
+
+/// One of several inputs, as shown in the report.
+#[derive(Clone, Debug)]
+pub struct FileReport {
+    /// As passed to `feed_named`, made safe to display.
+    pub name: String,
+    pub events: u64,
+    /// Events at level error or fatal.
+    pub errors: u64,
+    /// Most events state no level that is known.
+    pub unknown_levels: bool,
+    /// Milliseconds since the Unix epoch.
+    pub time_range: Option<(i64, i64)>,
+    pub zone: Zone,
+    /// Start and error count of the minute with the most errors.
+    pub worst_minute: Option<(i64, u32)>,
+    /// The minutes of some errors were not remembered.
+    pub partial: bool,
+    /// Events whose template is known for this input. Less than `events` after
+    /// a filter, or when the limit for such pairs was reached.
+    pub counted: u64,
+}
+
+/// How many events of a template came from an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileCount {
+    /// Index into [`Report::files`](crate::Report::files).
+    pub file: usize,
+    pub count: u64,
+}
+
+/// A moment when several inputs began to fail.
+#[derive(Clone, Debug)]
+pub struct Incident {
+    /// Minutes, in milliseconds since the Unix epoch. `end` is the last minute with unusually many errors.
+    pub start: i64,
+    pub end: i64,
+    pub members: Vec<Member>,
+    /// More than chance would explain.
+    pub certain: bool,
+    /// Errors that occurred only then, and in at least two of the inputs: indices into `Report::templates`.
+    pub shared: Vec<usize>,
+    /// The same inputs failed together this many times, the last time at `last`.
+    pub times: usize,
+    pub last: i64,
+    /// Distance between two times, when it is always the same.
+    pub every: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Member {
+    /// Index into [`Report::files`](crate::Report::files).
+    pub file: usize,
+    /// Its first minute with unusually many errors.
+    pub start: i64,
+    /// Errors in such minutes around then.
+    pub errors: u64,
+}
+
+/// Collected while an input is read.
+pub(crate) struct FileStats {
+    pub name: String,
+    pub events: u64,
+    pub errors: u64,
+    pub unknown: u64,
+    pub range: (i64, i64),
+    /// Times without and with an offset from UTC.
+    pub zones: [u64; 2],
+    pub counted: u64,
+    minutes: Vec<(i32, u32)>,
+    partial: bool,
+}
+
+impl FileStats {
+    pub fn new(name: &str) -> Self {
+        FileStats {
+            name: name.to_string(),
+            events: 0,
+            errors: 0,
+            unknown: 0,
+            range: (i64::MAX, i64::MIN),
+            zones: [0; 2],
+            counted: 0,
+            minutes: Vec::new(),
+            partial: false,
+        }
+    }
+
+    /// `all` counts the minutes of all inputs.
+    #[inline]
+    pub fn add(&mut self, level: Level, ts: Option<i64>, all: &mut usize) {
+        self.events += 1;
+        self.unknown += u64::from(level == Level::Unknown);
+        if let Some(ts) = ts {
+            self.range = (self.range.0.min(ts), self.range.1.max(ts));
+        }
+        if level < Level::Error {
+            return;
+        }
+        self.errors += 1;
+        let Some(ts) = ts else { return };
+        let minute = ts.div_euclid(MINUTE) as i32;
+        let at = match self.minutes.last() {
+            Some(l) if l.0 == minute => Ok(self.minutes.len() - 1),
+            Some(l) if l.0 > minute => self.minutes.binary_search_by_key(&minute, |m| m.0),
+            _ => Err(self.minutes.len()),
+        };
+        match at {
+            Ok(i) => self.minutes[i].1 = self.minutes[i].1.saturating_add(1),
+            Err(_) if self.minutes.len() >= MAX_MINUTES || *all >= MAX_ALL_MINUTES => self.partial = true,
+            Err(i) => {
+                self.minutes.insert(i, (minute, 1));
+                *all += 1;
+            }
+        }
+    }
+
+    fn zone(&self) -> Zone {
+        match self.zones {
+            [0, _] => Zone::Utc,
+            [_, 0] => Zone::AsWritten,
+            _ => Zone::Mixed,
+        }
+    }
+
+    /// Minutes from the first event to the last.
+    fn span(&self) -> i64 {
+        if self.range.0 > self.range.1 {
+            return 0;
+        }
+        self.range.1.div_euclid(MINUTE) - self.range.0.div_euclid(MINUTE) + 1
+    }
+
+    pub fn report(&self) -> FileReport {
+        FileReport {
+            name: crate::sanitize(&self.name),
+            events: self.events,
+            errors: self.errors,
+            unknown_levels: self.unknown * 2 > self.events,
+            time_range: (self.range.0 <= self.range.1).then_some(self.range),
+            zone: self.zone(),
+            worst_minute: self.minutes.iter().rev().max_by_key(|m| m.1).map(|m| (m.0 as i64 * MINUTE, m.1)),
+            partial: self.partial,
+            counted: self.counted,
+        }
+    }
+
+    /// Errors per minute when nothing special happens. An outage must not count
+    /// as usual, even one that fills a good part of the log.
+    fn usual(&self) -> f64 {
+        let span = self.span().max(1);
+        let quiet = span - self.minutes.len() as i64;
+        if quiet * 5 >= span {
+            // With random errors, the share of minutes without any tells their rate.
+            return (span as f64 / quiet as f64).ln();
+        }
+        let mut n: Vec<u32> = self.minutes.iter().map(|m| m.1).collect();
+        n.sort_unstable();
+        n[(span / 2 - quiet).clamp(0, n.len() as i64 - 1) as usize] as f64
+    }
+
+    /// Whether unusually many errors began at a moment that others have in common.
+    fn joins(&self, file: usize, usual: f64, start: i64, of: usize) -> Option<Member> {
+        let from = self.minutes.partition_point(|m| (m.0 as i64) < start);
+        let near = self.minutes[from..].iter().take_while(|m| m.0 as i64 <= start + NEAR);
+        let before = self.minutes[..from].iter().rev().take_while(|m| m.0 as i64 >= start - NEAR - 1);
+        let n = near.clone().fold(0u32, |n, m| n.saturating_add(m.1));
+        let before = before.fold(0u32, |n, m| n.saturating_add(m.1));
+        let first = near.clone().next()?.0 as i64;
+        // What was failing already did not begin now.
+        let began = before < n / 2;
+        (began && unusual((usual * (NEAR + 1) as f64).max(0.01), n, of as f64)).then_some(Member {
+            file,
+            start: first * MINUTE,
+            errors: n as u64,
+        })
+    }
+
+    /// Stretches of minutes with more errors than usual, or `None` when there are too many.
+    fn episodes(&self, usual: f64) -> Option<Vec<Episode>> {
+        let (usual, span) = (usual.max(0.01), self.span().max(1) as f64);
+        let mut out: Vec<Episode> = Vec::new();
+        for &(minute, n) in self.minutes.iter().filter(|m| unusual(usual, m.1, span)) {
+            match out.last_mut() {
+                Some(e) if minute as i64 - e.end <= NEAR => {
+                    e.end = minute as i64;
+                    e.errors += n as u64;
+                }
+                _ => out.push(Episode { start: minute as i64, end: minute as i64, errors: n as u64 }),
+            }
+        }
+        (out.len() <= MAX_EPISODES).then_some(out)
+    }
+}
+
+/// Whether `n` errors in a minute are more than chance, in any of `span` minutes.
+fn unusual(usual: f64, n: u32, span: f64) -> bool {
+    if n < 3 || (n as f64) < 2.0 * usual {
+        return false;
+    }
+    if usual > 50.0 || n as f64 > 10.0 * usual + 50.0 {
+        return true;
+    }
+    let mut p = (-usual).exp();
+    let mut below = 0.0;
+    for i in 0..n {
+        below += p;
+        p *= usual / (i + 1) as f64;
+    }
+    (1.0 - below) * span < CHANCE
+}
+
+#[derive(Clone, Copy)]
+struct Episode {
+    start: i64,
+    end: i64,
+    errors: u64,
+}
+
+/// What `incidents` needs to know about a template.
+pub(crate) struct Kind<'a> {
+    pub error: bool,
+    pub seen: Option<(i64, i64)>,
+    pub files: &'a [FileCount],
+}
+
+/// Finds the moments when several inputs began to fail, most telling first.
+pub(crate) fn incidents(files: &[FileStats], kinds: &[Kind]) -> Vec<Incident> {
+    let mut all = Vec::new();
+    // Clocks with and without a time zone cannot be compared.
+    for zone in [Zone::Utc, Zone::AsWritten] {
+        let same: Vec<usize> = (0..files.len()).filter(|&i| files[i].span() > 0 && files[i].zone() == zone).collect();
+        if same.len() > 1 {
+            together(files, &same, kinds, &mut all);
+        }
+    }
+    let mut all = repeats(all);
+    all.sort_by_key(|i| (!i.certain, i.times > 2, std::cmp::Reverse(i.members.len()), i.start));
+    all
+}
+
+fn together(files: &[FileStats], same: &[usize], kinds: &[Kind], out: &mut Vec<Incident>) {
+    let mut episodes: Vec<(usize, Episode)> = Vec::new();
+    // For starts up to so many minutes apart and each number of inputs, the probability that
+    // so many begin to fail around one given moment.
+    let mut odds: Vec<Vec<f64>> = vec![vec![1.0]; NEAR as usize + 1];
+    let usual: Vec<f64> = same.iter().map(|&i| files[i].usual()).collect();
+    for (&i, &usual) in same.iter().zip(&usual) {
+        // An input that fails all the time has no moment of its own.
+        let found = files[i].episodes(usual).unwrap_or_default();
+        for (apart, odds) in odds.iter_mut().enumerate().filter(|_| !found.is_empty()) {
+            let p = ((found.len() * (2 * apart + 1)) as f64 / files[i].span() as f64).min(1.0);
+            odds.push(0.0);
+            for k in (0..odds.len()).rev() {
+                odds[k] = odds[k] * (1.0 - p) + if k > 0 { odds[k - 1] * p } else { 0.0 };
+            }
+        }
+        episodes.extend(found.into_iter().map(|e| (i, e)));
+    }
+    episodes.sort_by_key(|(i, e)| (e.start, *i));
+    let first = same.iter().map(|&i| files[i].range.0).min().unwrap_or(0);
+    let last = same.iter().map(|&i| files[i].range.1).max().unwrap_or(0);
+    let minutes = ((last - first) / MINUTE + 1) as f64;
+    // Episodes of one input are further apart than a window is wide, so each counts once.
+    let mut end = 0;
+    let mut moments: Vec<(usize, usize)> = Vec::new();
+    for from in 0..episodes.len() {
+        while end < episodes.len() && episodes[end].1.start - episodes[from].1.start <= NEAR {
+            end += 1;
+        }
+        if end - from > 1 {
+            moments.push((from, end));
+        }
+    }
+    moments.sort_by_key(|(from, to)| (std::cmp::Reverse(to - from), *from));
+    let mut used = vec![false; episodes.len()];
+    let mut kept = 0;
+    for (from, to) in moments {
+        if kept >= MAX_MOMENTS {
+            break;
+        }
+        if used[from..to].contains(&true) {
+            continue;
+        }
+        used[from..to].fill(true);
+        kept += 1;
+        let part = &episodes[from..to];
+        let (start, end) = (part[0].1.start, part.iter().map(|x| x.1.end).max().unwrap_or(0));
+        let inside = |at: i64| (start - 1..=end + 1).contains(&at.div_euclid(MINUTE));
+        let member = |f: &FileCount| part.iter().any(|x| x.0 == f.file);
+        let shared = (0..kinds.len()).filter(|&i| {
+            let k = &kinds[i];
+            let then = k.seen.is_some_and(|(a, b)| inside(a) && inside(b));
+            k.error && then && k.files.iter().filter(|f| member(f)).count() > 1
+        });
+        let shared: Vec<usize> = shared.take(3).collect();
+        // Starts in the same minute say more than starts three minutes apart.
+        let chance = |(apart, odds): (usize, &Vec<f64>)| {
+            let near = |from: usize| {
+                part[from..].iter().take_while(|x| x.1.start - part[from].1.start <= apart as i64).count()
+            };
+            let most = (0..part.len()).map(near).max().unwrap_or(0);
+            let windows = (minutes / (2 * apart + 1) as f64).max(1.0);
+            odds[most.min(odds.len())..].iter().sum::<f64>() * windows * (NEAR + 1) as f64
+        };
+        let chance = odds.iter().enumerate().map(chance).fold(1.0, f64::min);
+        let certain = chance < CHANCE || !shared.is_empty();
+        let mut members: Vec<Member> =
+            part.iter().map(|(file, e)| Member { file: *file, start: e.start * MINUTE, errors: e.errors }).collect();
+        if certain {
+            // Once the moment is known, fewer errors are enough to belong to it.
+            let more = same.iter().zip(&usual).filter(|(&i, _)| !part.iter().any(|x| x.0 == i));
+            members.extend(more.filter_map(|(&i, &usual)| files[i].joins(i, usual, start, same.len())));
+        }
+        out.push(Incident {
+            start: start * MINUTE,
+            end: end * MINUTE,
+            members,
+            certain,
+            shared,
+            times: 1,
+            last: start * MINUTE,
+            every: None,
+        });
+    }
+}
+
+/// Joins moments with mostly the same inputs, such as a job that fails every hour.
+fn repeats(mut all: Vec<Incident>) -> Vec<Incident> {
+    all.sort_by_key(|i| (std::cmp::Reverse(i.members.len()), i.start));
+    let mut groups: Vec<Vec<Incident>> = Vec::new();
+    for i in all {
+        let set: HashMap<usize, ()> = i.members.iter().map(|m| (m.file, ())).collect();
+        let like = |g: &&mut Vec<Incident>| {
+            let common = g[0].members.iter().filter(|m| set.contains_key(&m.file)).count();
+            common * 3 >= (g[0].members.len() + set.len() - common) * 2
+        };
+        match groups.iter_mut().find(like) {
+            Some(g) => g.push(i),
+            None => groups.push(vec![i]),
+        }
+    }
+    let mut out = Vec::new();
+    for mut g in groups {
+        if g.len() < 3 {
+            out.append(&mut g);
+            continue;
+        }
+        let mut starts: Vec<i64> = g.iter().map(|i| i.start).collect();
+        starts.sort_unstable();
+        let steps: Vec<i64> = starts.windows(2).map(|w| w[1] - w[0]).collect();
+        let mut sorted = steps.clone();
+        sorted.sort_unstable();
+        let step = sorted[sorted.len() / 2];
+        // One missed run does not end a schedule.
+        let steady = steps.iter().all(|s| {
+            let runs = (s + step / 2) / step;
+            runs > 0 && (s - runs * step).abs() <= NEAR * MINUTE
+        });
+        let certain = g.iter().any(|i| i.certain);
+        let (times, last) = (g.len(), starts[starts.len() - 1]);
+        // The largest comes first. It stands for all, with the time of the first.
+        let first = g.swap_remove(0);
+        let shift = starts[0] - first.start;
+        out.push(Incident {
+            start: starts[0],
+            end: first.end + shift,
+            members: first.members.iter().map(|m| Member { start: m.start + shift, ..*m }).collect(),
+            certain,
+            shared: Vec::new(),
+            times,
+            last,
+            every: (steady && step > 2 * NEAR * MINUTE).then_some(step),
+        });
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DAY: i64 = 1440;
+
+    /// A small generator, so that every run is the same.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0 % n
+        }
+    }
+
+    /// 30 files over a day, with 0, 5, 40 or 400 unrelated errors each.
+    fn day(dice: &mut Dice) -> Vec<FileStats> {
+        let noise = |i: usize, dice: &mut Dice| {
+            let mut f = FileStats::new(&format!("{i}"));
+            f.zones = [0, 1];
+            let mut times: Vec<i64> =
+                (0..[0, 5, 40, 400][i % 4]).map(|_| dice.below(DAY as u64 * 60_000) as i64).collect();
+            times.extend([0, DAY * MINUTE - 1]);
+            f.add(Level::Info, Some(0), &mut 0);
+            f.add(Level::Info, Some(DAY * MINUTE - 1), &mut 0);
+            times[2.min(times.len())..].iter().for_each(|t| f.add(Level::Error, Some(*t), &mut 0));
+            f
+        };
+        (0..30).map(|i| noise(i, dice)).collect()
+    }
+
+    fn fail(f: &mut FileStats, minute: i64, n: usize, dice: &mut Dice) {
+        for _ in 0..n {
+            f.add(Level::Error, Some(minute * MINUTE + dice.below(100_000) as i64), &mut 0);
+        }
+    }
+
+    #[test]
+    fn a_common_failure_is_found_and_lone_ones_are_not() {
+        let mut dice = Dice(7);
+        let (mut found, mut exact) = (0, 0);
+        for _ in 0..100 {
+            let mut files = day(&mut dice);
+            for i in (0..30).step_by(5) {
+                let at = dice.below(1430) as i64;
+                fail(&mut files[i], at, 30, &mut dice);
+            }
+            let wrong = incidents(&files, &[]).into_iter().filter(|i| i.certain).count();
+            assert_eq!(wrong, 0);
+            for (i, n) in [(1, 25), (2, 60), (3, 9), (4, 6)] {
+                fail(&mut files[i], 700, n, &mut dice);
+            }
+            let all = incidents(&files, &[]);
+            if let Some(i) = all.iter().find(|i| i.certain) {
+                found += 1;
+                exact += usize::from([1, 2, 3, 4].iter().all(|f| i.members.iter().any(|m| m.file == *f)));
+            }
+        }
+        assert!(found >= 97 && exact >= 90, "{found} {exact}");
+    }
+
+    #[test]
+    fn a_failing_schedule_is_one_entry() {
+        let mut dice = Dice(3);
+        let mut files = day(&mut dice);
+        for f in files.iter_mut().take(10) {
+            for hour in (0..24).filter(|h| *h != 7) {
+                fail(f, hour * 60, 8, &mut dice);
+            }
+        }
+        let all: Vec<_> = incidents(&files, &[]).into_iter().filter(|i| i.certain).collect();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].times == 23 && all[0].every.is_some_and(|e| (e / MINUTE - 60).abs() <= 1), "{all:?}");
+    }
+
+    #[test]
+    fn steady_errors_are_no_episode() {
+        let mut dice = Dice(11);
+        for per_day in [20, 400, 3000, 100_000, 1_000_000] {
+            let mut f = FileStats::new("x");
+            f.add(Level::Info, Some(0), &mut 0);
+            f.add(Level::Info, Some(DAY * MINUTE - 1), &mut 0);
+            (0..per_day).for_each(|_| f.add(Level::Error, Some(dice.below(86_400_000) as i64), &mut 0));
+            assert!(f.episodes(f.usual()).unwrap().is_empty(), "{per_day}");
+            fail(&mut f, 600, 3 * per_day / 1440 + 30, &mut dice);
+            assert_eq!(f.episodes(f.usual()).unwrap().len(), 1, "{per_day}");
+        }
+    }
+
+    #[test]
+    fn a_long_outage_is_not_the_usual_state() {
+        let mut f = FileStats::new("x");
+        f.add(Level::Info, Some(0), &mut 0);
+        f.add(Level::Info, Some(60 * MINUTE - 1), &mut 0);
+        (25..60).for_each(|m| (0..40).for_each(|_| f.add(Level::Error, Some(m * MINUTE), &mut 0)));
+        let e = f.episodes(f.usual()).unwrap();
+        assert!(e.len() == 1 && e[0].start == 25 && e[0].end == 59);
+    }
+
+    #[test]
+    fn clocks_without_a_zone_are_compared_only_with_each_other() {
+        let mut dice = Dice(5);
+        let mut files = day(&mut dice);
+        files.truncate(8);
+        for (i, f) in files.iter_mut().enumerate() {
+            f.zones = if i < 4 { [1, 0] } else { [0, 1] };
+            fail(f, 700, 40, &mut dice);
+        }
+        let all = incidents(&files, &[]);
+        assert!(all.len() == 2 && all.iter().all(|i| i.members.len() == 4), "{all:?}");
+    }
+}

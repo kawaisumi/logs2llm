@@ -1,6 +1,7 @@
 use crate::console::{ExcerptLine, Keeper};
 use crate::diff::{self, Change};
 use crate::drain::Drain;
+use crate::files::{self, FileCount, FileReport, FileStats, Incident, Kind};
 use crate::ingest::multiline::{self, Grouper};
 use crate::ingest::{clip_middle, json, lines, text, Event};
 use crate::mask::{hash_bytes, Masked, Var};
@@ -26,6 +27,8 @@ const LATEST: i64 = 4_102_444_800_000;
 const MAX_JUMP: u64 = 400 * 86_400_000;
 /// Marks the slot of a whole word. Values inside a word are numbered from 0.
 const WORD: u64 = 0xff;
+/// Inputs that were not read and are named.
+const MAX_UNREAD: usize = 20;
 /// Occurrences whose line is known.
 const MAX_LINES: usize = 10;
 /// Templates seen a few times in the baseline only that a diff lists.
@@ -71,6 +74,8 @@ struct Stats {
     count: [u64; 2],
     line: u64,
     lines: Vec<u64>,
+    /// Input and number of events, in the order they were read.
+    files: Vec<(u32, u64)>,
     first: i64,
     last: i64,
     sample: Sample,
@@ -105,7 +110,13 @@ pub struct Analyzer {
     sketch: Sketch,
     /// Times without and with an offset from UTC.
     zones: [u64; 2],
-    files: Vec<String>,
+    files: Vec<FileStats>,
+    /// Minutes remembered for all inputs, and pairs of template and input.
+    minutes: usize,
+    pairs: usize,
+    cut: Vec<(String, String)>,
+    unread: Vec<(String, String)>,
+    more_unread: usize,
     keeper: Keeper,
     /// Events in a row whose time is far from the ones before.
     strays: u32,
@@ -124,6 +135,8 @@ pub struct TemplateReport {
     pub score: f64,
     /// Input of the first occurrence, when there were several.
     pub file: Option<String>,
+    /// The inputs it occurred in, when there were several, most events first.
+    pub files: Vec<FileCount>,
     /// Line of the first occurrence in its input.
     pub first_line: u64,
     /// Lines of the first few occurrences.
@@ -223,6 +236,15 @@ pub struct Report {
     pub bucket_ms: i64,
     /// Start, all events and error events of each bucket.
     pub timeline: Vec<(i64, u32, u32)>,
+    /// The inputs, when there were several.
+    pub files: Vec<FileReport>,
+    /// Moments when several inputs began to fail, most telling first.
+    pub incidents: Vec<Incident>,
+    /// Inputs that ended early, each with the reason.
+    pub cut: Vec<(String, String)>,
+    /// Inputs that were not read, each with the reason, and the number of further ones.
+    pub unread: Vec<(String, String)>,
+    pub more_unread: usize,
     /// Sorted by descending score. For a diff, only templates that changed.
     pub templates: Vec<TemplateReport>,
     pub is_diff: bool,
@@ -272,6 +294,11 @@ impl Analyzer {
             sketch: Sketch::default(),
             zones: [0; 2],
             files: Vec::new(),
+            minutes: 0,
+            pairs: 0,
+            cut: Vec::new(),
+            unread: Vec::new(),
+            more_unread: 0,
             keeper,
             strays: 0,
         }
@@ -288,7 +315,7 @@ impl Analyzer {
     /// Like [`feed_side`](Self::feed_side). The name tells inputs apart in the report.
     pub fn feed_named(&mut self, reader: impl Read, side: Side, name: &str) -> io::Result<()> {
         let mut grouper = Grouper::new(self.config.redact);
-        self.files.push(name.to_string());
+        self.files.push(FileStats::new(name));
         let mut keeper = std::mem::take(&mut self.keeper);
         if side == Side::Baseline {
             keeper = Keeper::disabled();
@@ -299,11 +326,28 @@ impl Analyzer {
             grouper.push(line, &mut |e| self.event(e, side));
         });
         self.keeper = keeper;
-        self.bytes += bytes?;
+        // What could be read before a failure still counts.
         self.lines += grouper.lines();
         grouper.finish(&mut |e| self.event(e, side));
         self.last_ts = None;
+        self.bytes += bytes?;
         Ok(())
+    }
+
+    /// Notes in the report that the input read last ended early.
+    pub fn cut(&mut self, reason: &str) {
+        if let Some(f) = self.files.last() {
+            self.cut.push((crate::sanitize(&f.name), crate::sanitize(reason)));
+        }
+    }
+
+    /// Notes in the report that an input was not read at all.
+    pub fn skip(&mut self, name: &str, reason: &str) {
+        if self.unread.len() < MAX_UNREAD {
+            self.unread.push((crate::sanitize(name), crate::sanitize(reason)));
+        } else {
+            self.more_unread += 1;
+        }
     }
 
     fn event(&mut self, mut e: Event, side: Side) {
@@ -322,6 +366,9 @@ impl Analyzer {
         }
         if side == Side::Incident && e.ts.is_some() {
             self.zones[e.zoned as usize] += 1;
+            if let Some(f) = self.files.last_mut() {
+                f.zones[e.zoned as usize] += 1;
+            }
         }
         // A crash rarely prints a time. The line before it is close enough.
         // One with a time that nobody believes has none.
@@ -335,6 +382,9 @@ impl Analyzer {
         }
         if side == Side::Incident {
             self.levels[e.level as usize] += 1;
+            if let Some(f) = self.files.last_mut() {
+                f.add(e.level, e.ts, &mut self.minutes);
+            }
             if let Some(ts) = e.ts {
                 self.range = (self.range.0.min(ts), self.range.1.max(ts));
                 let b = self.scale.bucket(ts).or_else(|| {
@@ -414,6 +464,7 @@ impl Analyzer {
                 count: [0; 2],
                 line: e.line,
                 lines: Vec::new(),
+                files: Vec::new(),
                 first: i64::MAX,
                 last: i64::MIN,
                 sample: self.sample(&e),
@@ -437,6 +488,16 @@ impl Analyzer {
         let s = &mut self.stats[id];
         s.count[side as usize] += 1;
         if side == Side::Incident {
+            let file = self.files.len() as u32 - 1;
+            let known = s.files.last().is_some_and(|f| f.0 == file);
+            if !known && self.pairs < files::MAX_PAIRS {
+                self.pairs += 1;
+                s.files.push((file, 0));
+            }
+            if let Some(f) = s.files.last_mut().filter(|f| f.0 == file) {
+                f.1 += 1;
+                self.files[file as usize].counted += 1;
+            }
             if s.lines.len() < MAX_LINES {
                 s.lines.push(e.line);
             }
@@ -800,7 +861,7 @@ impl Analyzer {
         let background: Vec<bool> = (0..self.stats.len()).map(|i| self.background(i, active)).collect();
         let onset = self.onset(active, &background);
         let onset_bucket = onset.and_then(|t| self.scale.bucket(t));
-        let several = self.files.iter().filter(|f| !f.is_empty()).count() > 1;
+        let several = self.files.iter().filter(|f| !f.name.is_empty()).count() > 1;
         let kept = self.keeper.finish(self.config.redact, display);
         let mut templates: Vec<TemplateReport> = Vec::new();
         for (((t, s), hist), noise) in self.drain.templates.iter().zip(self.stats).zip(&self.hists).zip(background) {
@@ -873,6 +934,11 @@ impl Analyzer {
                 (self.scale.origin + i as i64 * self.scale.width, n)
             });
             let seen = s.first <= s.last;
+            let mut from: Vec<FileCount> = match several && !is_diff {
+                true => s.files.iter().map(|&(file, count)| FileCount { file: file as usize, count }).collect(),
+                false => Vec::new(),
+            };
+            from.sort_by_key(|f| std::cmp::Reverse(f.count));
             templates.push(TemplateReport {
                 level: t.level,
                 template: display(&text),
@@ -881,7 +947,8 @@ impl Analyzer {
                 baseline_count: s.count[0],
                 change,
                 score,
-                file: (several && !is_diff).then(|| crate::sanitize(&self.files[s.file as usize])),
+                file: (several && !is_diff).then(|| crate::sanitize(&self.files[s.file as usize].name)),
+                files: from,
                 first_line: s.line,
                 lines: s.lines,
                 first_seen: seen.then_some(s.first),
@@ -916,6 +983,19 @@ impl Analyzer {
             t.score = t.score.min(worst - 0.01);
         }
         templates.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.first_line.cmp(&b.first_line)));
+        let (mut files, mut incidents) = (Vec::new(), Vec::new());
+        if several && !is_diff {
+            let kinds: Vec<Kind> = templates
+                .iter()
+                .map(|t| Kind {
+                    error: t.level >= Level::Error && !t.overflow,
+                    seen: t.first_seen.zip(t.last_seen),
+                    files: &t.files,
+                })
+                .collect();
+            incidents = files::incidents(&self.files, &kinds);
+            files = self.files.iter().map(FileStats::report).collect();
+        }
         Report {
             lines: self.lines,
             bytes: self.bytes,
@@ -932,6 +1012,11 @@ impl Analyzer {
             timeline: (0..active.min(BUCKETS))
                 .map(|i| (self.scale.origin + i as i64 * self.scale.width, self.all[i], self.errors[i]))
                 .collect(),
+            files,
+            incidents,
+            cut: self.cut,
+            unread: self.unread,
+            more_unread: self.more_unread,
             templates,
             is_diff,
             onset,

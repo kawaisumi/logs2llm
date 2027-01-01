@@ -160,24 +160,26 @@ pub fn plan(
     budget: usize,
     cost: impl FnMut(usize, Detail) -> usize,
 ) -> Vec<(usize, Detail)> {
-    plan_with_bulk(important, noise, budget, &[], |_| false, cost)
+    plan_with_bulk(important, noise, budget, &[], &[], |_| false, cost)
 }
 
 /// Like `plan`, and names each item in `bulk`, what most of the log consists
-/// of, as long as no item that `matters` disappears for it.
+/// of, as long as no item that `matters` disappears for it. The items in `first`
+/// are named right after the three most important ones.
 pub fn plan_with_bulk(
     important: usize,
     noise: usize,
     budget: usize,
+    first: &[usize],
     bulk: &[usize],
     matters: impl Fn(usize) -> bool,
     mut cost: impl FnMut(usize, Detail) -> usize,
 ) -> Vec<(usize, Detail)> {
     let mut known = HashMap::new();
     let mut cost = |i: usize, d: Detail| *known.entry((i, d)).or_insert_with(|| cost(i, d));
-    let plain = choose(important, noise, budget, &[], &mut cost);
+    let plain = choose(important, noise, budget, first, &[], &mut cost);
     for n in (1..=bulk.len()).rev() {
-        let with = choose(important, noise, budget, &bulk[..n], &mut cost);
+        let with = choose(important, noise, budget, first, &bulk[..n], &mut cost);
         let lost = |x: &(usize, Detail)| matters(x.0) && with.binary_search_by_key(&x.0, |w| w.0).is_err();
         if !plain.iter().any(lost) {
             return with;
@@ -190,6 +192,7 @@ fn choose(
     important: usize,
     noise: usize,
     budget: usize,
+    first: &[usize],
     bulk: &[usize],
     cost: &mut impl FnMut(usize, Detail) -> usize,
 ) -> Vec<(usize, Detail)> {
@@ -197,14 +200,21 @@ fn choose(
     let mut used = 0;
     // 1. Name as many problems as fit into 40%, more of a small budget, so that depth never hides breadth.
     let breadth = (budget * 3 / 5).min(700).max(budget * 2 / 5);
-    for (i, slot) in chosen.iter_mut().enumerate().take(important) {
+    let top = important.min(3);
+    let mut full = false;
+    let mut named = vec![false; important + noise];
+    first.iter().for_each(|&i| named[i] = true);
+    for i in (0..top).chain(first.iter().copied()).chain(top..important) {
+        if chosen[i].is_some() || full && !named[i] {
+            continue;
+        }
         let c = cost(i, Detail::Line);
-        let share = if i < 3 { budget * 7 / 10 } else { breadth };
+        let share = if i < 3 { budget * 17 / 20 } else { breadth };
         if used + c <= share || i == 0 && c <= budget {
-            *slot = Some((Detail::Line, c));
+            chosen[i] = Some((Detail::Line, c));
             used += c;
         } else if used > breadth * 5 / 6 {
-            break;
+            full = true;
         }
     }
     let mut upgrade =
@@ -279,7 +289,7 @@ mod tests {
             let cost = |i: usize, d: Detail| 12 + i * 5 % 17 + d as usize * 30;
             let matters = |i: usize| i < 60;
             let plain = plan(70, 50, budget, cost);
-            let bulk = plan_with_bulk(70, 50, budget, &[119, 118, 80], matters, cost);
+            let bulk = plan_with_bulk(70, 50, budget, &[], &[119, 118, 80], matters, cost);
             assert!(bulk.iter().map(|&(i, d)| cost(i, d)).sum::<usize>() <= budget);
             assert!(plain.iter().filter(|x| matters(x.0)).all(|x| bulk.iter().any(|y| x.0 == y.0)), "{budget}");
             assert!(budget < 2500 || bulk.last().unwrap().0 == 119, "{bulk:?}");

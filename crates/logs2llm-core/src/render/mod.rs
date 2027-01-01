@@ -1,11 +1,14 @@
 //! Writes a [`Report`] as Markdown, plain text or JSON within a token budget.
 
+mod inputs;
+
 use crate::budget::{plan_with_bulk, Detail, HeuristicCounter, TokenCounter};
 use crate::diff::Change;
 use crate::ingest::time;
 use crate::slots::show_number;
 use crate::stack::{cause, clip, fold};
 use crate::{ExcerptLine, FieldReport, Level, Report, Shift, TemplateReport, Zone};
+use inputs::Room;
 use serde_json::{json, Map, Value};
 use std::fmt::Write;
 
@@ -50,7 +53,10 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
             if report.events == 0 || text.len() / 64 > budget {
                 continue;
             }
-            let whole = if options.format == Format::Markdown { fenced(text) } else { text.clone() };
+            let mut whole = if options.format == Format::Markdown { fenced(text) } else { text.clone() };
+            if let Some(unread) = r.unread() {
+                whole = format!("{unread}\n{whole}");
+            }
             if counter.count(&whole) <= budget {
                 return whole;
             }
@@ -59,16 +65,18 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     let mut excerpt = r.excerpt(budget, counter);
     let (mut order, important) = r.order(&excerpt);
     let mut timeline = budget >= 800;
-    let fixed = counter.count(&r.assemble(&[], &excerpt, timeline)) + 8;
+    let mut room = r.room(budget, counter);
+    let fixed = counter.count(&r.assemble(&[], &excerpt, timeline, room)) + 8;
     let noise = order.len() - important;
     let bulk = r.bulk(&order);
+    let first = r.one_per_file(&order);
     let is_error = |i: usize| report.templates[order[i]].level >= Level::Error;
     let cost = |i: usize, d| counter.count(&r.item(order[i], d, 88)) + 2;
-    let mut items = plan_with_bulk(important, noise, budget.saturating_sub(fixed), &bulk, is_error, cost);
+    let mut items = plan_with_bulk(important, noise, budget.saturating_sub(fixed), &first, &bulk, is_error, cost);
     // What can go first when the estimate was too low: the background, except for the bulk.
     let mut spare = vec![false; report.templates.len()];
     order[important..].iter().for_each(|&i| spare[i] = true);
-    bulk.iter().for_each(|&i| spare[order[i]] = false);
+    bulk.iter().chain(&first).for_each(|&i| spare[order[i]] = false);
     for (i, d) in &mut items {
         *d = r.useful(order[*i], *d, &excerpt);
         *i = order[*i];
@@ -76,13 +84,18 @@ pub fn render_with(report: &Report, options: &RenderOptions, counter: &dyn Token
     order.clear();
     // Costs are additive only to a first approximation. Measure the whole.
     loop {
-        let out = r.assemble(&items, &excerpt, timeline);
+        let out = r.assemble(&items, &excerpt, timeline, room);
         let n = counter.count(&out);
-        if n <= budget || n <= max && items.is_empty() && excerpt.is_empty() {
+        let bare = room.rows + room.moments == 0;
+        if n <= budget || n <= max && items.is_empty() && excerpt.is_empty() && bare {
             return out;
         }
         if timeline && items.len() < 4 {
             timeline = false;
+        } else if items.len() < 2 && room.rows > 0 {
+            room.rows /= 2;
+        } else if items.len() < 2 && room.moments > 0 {
+            room.moments -= 1;
         } else if items.is_empty() && excerpt.is_empty() {
             return r.minimal(max, counter);
         } else if items.len() < 2 && !excerpt.is_empty() {
@@ -201,7 +214,7 @@ impl Renderer<'_> {
         }
     }
 
-    fn assemble(&self, items: &[(usize, Detail)], excerpt: &[&ExcerptLine], timeline: bool) -> String {
+    fn assemble(&self, items: &[(usize, Detail)], excerpt: &[&ExcerptLine], timeline: bool, room: Room) -> String {
         let r = self.report;
         let mut hidden = vec![true; r.templates.len()];
         if !excerpt.is_empty() {
@@ -212,7 +225,7 @@ impl Renderer<'_> {
         items.iter().for_each(|x| hidden[x.0] = false);
         let left_out = self.left_out(&hidden);
         if self.options.format == Format::Json {
-            return self.json(items, excerpt, timeline, &left_out);
+            return self.json(items, excerpt, timeline, &left_out, (room, &hidden));
         }
         let md = self.options.format == Format::Markdown;
         // A reader of the first errors must know when most of the log is not here. Where every line
@@ -222,6 +235,7 @@ impl Renderer<'_> {
         if timeline {
             self.timeline(&mut s);
         }
+        self.inputs(&mut s, room, &hidden);
         let (detailed, lines): (Vec<_>, Vec<_>) = items.iter().partition(|x| x.1 > Detail::Line);
         if !excerpt.is_empty() {
             s.push_str(&excerpt_block(excerpt, r.lines, md));
@@ -307,6 +321,9 @@ impl Renderer<'_> {
         if r.is_diff {
             let _ = write!(s, "{} baseline events, {} incident events", r.baseline_events, r.events);
         } else {
+            if !r.files.is_empty() {
+                let _ = write!(s, "{} files, ", r.files.len());
+            }
             let _ = write!(s, "{} lines, {} events, {} templates", r.lines, r.events, r.templates.len());
         }
         for (level, n) in &r.levels {
@@ -327,6 +344,9 @@ impl Renderer<'_> {
         }
         if let Some(coverage) = coverage {
             let _ = writeln!(s, "{coverage}");
+        }
+        if let Some(unread) = self.unread() {
+            let _ = writeln!(s, "{unread}");
         }
         let notes = self.notes();
         for note in &notes {
@@ -494,8 +514,9 @@ impl Renderer<'_> {
             let once = t.count + t.baseline_count == 1;
             let _ = write!(
                 s,
-                "- [{}] {}",
+                "- [{}{}] {}",
                 self.facts(t),
+                self.in_files(t),
                 code(&one_line(if once { &t.sample } else { &t.template }, 240), md)
             );
             if let Some(c) = changes(t) {
@@ -511,8 +532,14 @@ impl Renderer<'_> {
                 let e: Vec<_> = t.examples.iter().take(3).map(|e| one_line(e, 40)).collect();
                 let _ = write!(s, " (e.g. {})", code(&e.join(", "), md));
             }
+            // The place names the file already when there is only one.
+            if t.files.len() > 1 && t.level >= Level::Warn {
+                let _ = write!(s, " | {}", self.origins(t, 3));
+            }
             if rare {
                 let _ = write!(s, " | {}", place(t, md));
+            } else if t.files.len() == 1 {
+                let _ = write!(s, " | {}", self.origins(t, 1));
             }
             if let Some(cause) = cause(&t.stack).filter(|c| !t.template.contains(c)) {
                 let _ = write!(s, " | {}", code(&one_line(cause, 160), md));
@@ -521,6 +548,7 @@ impl Renderer<'_> {
             return s;
         }
         let _ = write!(s, "{}{}. {}", if md { "### " } else { "" }, number, self.facts(t));
+        s.push_str(&self.in_files(t));
         let _ = write!(s, " | {}", source_line(t, md));
         if let (Some(a), Some(b)) = (t.first_seen, t.last_seen) {
             let _ = write!(s, " | {}", time::format(a, true));
@@ -539,6 +567,9 @@ impl Renderer<'_> {
         }
         s.push('\n');
         let full = detail == Detail::Full;
+        if t.files.len() > 1 {
+            let _ = writeln!(s, "Files: {}", self.origins(t, if full { 12 } else { 6 }));
+        }
         if t.count + t.baseline_count > 1 {
             if let Some(c) = changes(t) {
                 let _ = writeln!(s, "Changed: {}", code(&c, md));
@@ -605,6 +636,14 @@ impl Renderer<'_> {
             m.insert("changed".into(), json!(c));
         }
         m.insert("template".into(), json!(clip(&t.template, if full { 1000 } else { 300 })));
+        if !t.files.is_empty() {
+            let max = if detail > Detail::Line { 12 } else { 3 };
+            let name = |f: &crate::FileCount| json!([clip(&self.report.files[f.file].name, 60), f.count]);
+            m.insert("files".into(), json!(t.files.iter().take(max).map(name).collect::<Vec<_>>()));
+            if t.files.len() > max {
+                m.insert("file_count".into(), json!(t.files.len()));
+            }
+        }
         if detail > Detail::Line {
             if let Some(f) = &t.file {
                 m.insert("file".into(), json!(f));
@@ -640,7 +679,14 @@ impl Renderer<'_> {
         Value::Object(m)
     }
 
-    fn json(&self, items: &[(usize, Detail)], excerpt: &[&ExcerptLine], timeline: bool, left_out: &LeftOut) -> String {
+    fn json(
+        &self,
+        items: &[(usize, Detail)],
+        excerpt: &[&ExcerptLine],
+        timeline: bool,
+        left_out: &LeftOut,
+        (room, hidden): (Room, &[bool]),
+    ) -> String {
         let r = self.report;
         let levels: Map<String, Value> = r.levels.iter().map(|(l, n)| (l.label().to_lowercase(), json!(n))).collect();
         let mut m = Map::new();
@@ -703,6 +749,7 @@ impl Renderer<'_> {
                 .collect();
             m.insert("largest_omitted".into(), json!(each));
         }
+        self.json_inputs(&mut m, room, hidden);
         // One template per line keeps the output readable and easy to diff.
         let mut s = Value::Object(m).to_string();
         s.pop();

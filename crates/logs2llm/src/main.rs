@@ -1,5 +1,8 @@
+mod inputs;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flate2::read::MultiGzDecoder;
+use inputs::{Filter, Input};
 use logs2llm_core::{
     sanitize, Analyzer, Config, Format, HeuristicCounter, Level, RenderOptions, Report, Side, TokenCounter,
 };
@@ -11,6 +14,7 @@ use std::process::ExitCode;
 /// Compress huge logs into an LLM-ready error report that fits a token budget.
 ///
 ///   logs2llm app.log
+///   logs2llm logs/
 ///   kubectl logs deploy/api --since=1h | logs2llm --max-tokens 3000
 ///   logs2llm diff before.log after.log
 #[derive(Parser)]
@@ -18,18 +22,22 @@ use std::process::ExitCode;
 struct Cli {
     #[command(subcommand)]
     command: Option<Command>,
-    /// Log files, plain or gzip ("-" is standard input, also the default)
+    /// Log files, plain or gzip, or folders of them ("-" is standard input, also the default)
     files: Vec<PathBuf>,
+    #[command(flatten)]
+    choice: Choice,
     #[command(flatten)]
     options: Options,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Summarize one or more log files, the same as without a command
+    /// Summarize log files or folders, the same as without a command
     Analyze {
         #[arg(required = true)]
         files: Vec<PathBuf>,
+        #[command(flatten)]
+        choice: Choice,
         #[command(flatten)]
         options: Options,
     },
@@ -40,6 +48,16 @@ enum Command {
         #[command(flatten)]
         options: Options,
     },
+}
+
+#[derive(Args)]
+struct Choice {
+    /// Read only the files of a folder whose name matches, such as '*.log'. Can be repeated
+    #[arg(long, value_name = "PATTERN")]
+    include: Vec<String>,
+    /// Leave out the files of a folder whose name matches. Can be repeated
+    #[arg(long, value_name = "PATTERN")]
+    exclude: Vec<String>,
 }
 
 #[derive(Args)]
@@ -107,9 +125,9 @@ fn run(cli: Cli) -> io::Result<()> {
             } else {
                 vec!["-".into()]
             };
-            analyze(&files, &cli.options)
+            analyze(&files, cli.choice, &cli.options)
         }
-        Some(Command::Analyze { files, options }) => analyze(&files, &options),
+        Some(Command::Analyze { files, choice, options }) => analyze(&files, choice, &options),
         Some(Command::Diff { baseline, incident, options }) => {
             let mut a = analyzer(&options);
             a.feed_side(open(&baseline)?, Side::Baseline).map_err(|e| in_file(&baseline, e))?;
@@ -120,13 +138,35 @@ fn run(cli: Cli) -> io::Result<()> {
     }
 }
 
-fn analyze(files: &[PathBuf], options: &Options) -> io::Result<()> {
+fn analyze(paths: &[PathBuf], choice: Choice, options: &Options) -> io::Result<()> {
     let mut a = analyzer(options);
-    let names: Vec<String> = files.iter().map(|f| name(f)).collect();
-    for (f, name) in files.iter().zip(&names) {
-        a.feed_named(open(f)?, Side::Incident, name).map_err(|e| in_file(f, e))?;
+    let inputs = inputs::collect(paths, &Filter { include: choice.include, exclude: choice.exclude })?;
+    let mut names = Vec::new();
+    for (name, why) in &inputs.skipped {
+        a.skip(name, why);
     }
-    print(&a.finish(), &names.join(", "), options)
+    for Input { path, name, found } in &inputs.files {
+        if !found {
+            a.feed_named(open(path)?, Side::Incident, name).map_err(|e| in_file(path, e))?;
+            names.push(&name[..]);
+            continue;
+        }
+        // One bad file of a folder must not cost the report on all others.
+        match open_found(path) {
+            Err(e) => a.skip(name, &inputs::reason(&e)),
+            Ok(reader) => {
+                names.push(name);
+                if let Err(e) = a.feed_named(reader, Side::Incident, name) {
+                    a.cut(&inputs::reason(&e));
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "none of the files in the folder could be read"));
+    }
+    let source = if names.len() > 3 { format!("{} files", names.len()) } else { names.join(", ") };
+    print(&a.finish(), &source, options)
 }
 
 fn analyzer(o: &Options) -> Analyzer {
@@ -147,13 +187,17 @@ fn analyzer(o: &Options) -> Analyzer {
 
 /// Opens a log, unpacking gzip on the way.
 fn open(path: &Path) -> io::Result<Box<dyn Read>> {
-    let mut raw: Box<dyn Read> = if path.as_os_str() == "-" {
+    let raw: Box<dyn Read> = if path.as_os_str() == "-" {
         Box::new(io::stdin().lock())
     } else {
         Box::new(File::open(path).map_err(|e| in_file(path, e))?)
     };
+    unpack(raw).map_err(|e| in_file(path, e))
+}
+
+fn unpack(mut raw: Box<dyn Read>) -> io::Result<Box<dyn Read>> {
     let mut start = Vec::new();
-    raw.by_ref().take(6).read_to_end(&mut start).map_err(|e| in_file(path, e))?;
+    raw.by_ref().take(6).read_to_end(&mut start)?;
     let other = match &start[..] {
         [0x1f, 0x8b, ..] => return Ok(Box::new(MultiGzDecoder::new(io::Cursor::new(start).chain(raw)))),
         [0x28, 0xb5, 0x2f, 0xfd, ..] => "zstd -dc",
@@ -163,7 +207,22 @@ fn open(path: &Path) -> io::Result<Box<dyn Read>> {
         _ => return Ok(Box::new(io::Cursor::new(start).chain(raw))),
     };
     let message = format!("compressed. Unpack it first: {other} FILE | logs2llm");
-    Err(in_file(path, io::Error::new(io::ErrorKind::InvalidData, message)))
+    Err(io::Error::new(io::ErrorKind::InvalidData, message))
+}
+
+/// Opens a file that was found in a folder, where not everything is a log.
+fn open_found(path: &Path) -> io::Result<Box<dyn Read>> {
+    let mut log = unpack(Box::new(inputs::open_found(path)?)).map_err(|e| match e.kind() {
+        io::ErrorKind::InvalidData => io::Error::new(e.kind(), "compressed, but not with gzip"),
+        _ => e,
+    })?;
+    let mut start = Vec::new();
+    log.by_ref().take(8192).read_to_end(&mut start)?;
+    let utf16 = matches!(start[..], [0xff, 0xfe, ..] | [0xfe, 0xff, ..]);
+    if !utf16 && start.contains(&0) {
+        return Err(io::Error::other("not text"));
+    }
+    Ok(Box::new(io::Cursor::new(start).chain(log)))
 }
 
 fn label(path: &Path) -> String {
