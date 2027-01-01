@@ -870,8 +870,10 @@ impl Analyzer {
     fn report(mut self, is_diff: bool) -> Report {
         let total = self.events[1];
         let mut cover = std::mem::take(&mut self.lengths).map(diff::Length::measure);
+        // Without names, inputs are parts of one log.
+        let several = self.files.iter().filter(|f| !f.name.is_empty()).count() > 1;
         let mut between = Vec::new();
-        if self.files.len() > 1 && !is_diff {
+        if several && !is_diff {
             for f in &mut self.files {
                 f.measure(&cover[1].silent);
             }
@@ -893,7 +895,6 @@ impl Analyzer {
         let background: Vec<bool> = (0..self.stats.len()).map(|i| self.background(i, active)).collect();
         let onset = self.onset(active, &background);
         let onset_bucket = onset.and_then(|t| self.scale.bucket(t));
-        let several = self.files.iter().filter(|f| !f.name.is_empty()).count() > 1;
         let kept = self.keeper.finish(self.config.redact, display);
         let mut templates: Vec<TemplateReport> = Vec::new();
         for (((t, s), hist), noise) in self.drain.templates.iter().zip(self.stats).zip(&self.hists).zip(background) {

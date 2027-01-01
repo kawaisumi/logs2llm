@@ -410,3 +410,34 @@ fn files_that_fail_all_the_time_are_not_forgotten() {
         assert_eq!(out.contains("some errors of 6 files that fail all the time"), step == 7, "{out}");
     }
 }
+
+/// Library users can feed several inputs without names. They are then parts of one log.
+#[test]
+fn inputs_without_names_are_one_log() {
+    let line = |s: usize| format!("2026-05-01 {:02}:{:02}:{:02} ERROR failed\n", s / 3600, s / 60 % 60, s % 60);
+    let log = |from: usize| -> String { (from * 60..(from + 200) * 60).step_by(5).map(line).collect() };
+    for names in [["", "", ""], ["a.log", "", ""], ["", "", "a.log"], ["a.log", "b.log", ""], ["", "a.log", "b.log"]] {
+        let several = names.iter().filter(|n| !n.is_empty()).count() > 1;
+        for inputs in 2..=3 {
+            let mut a = Analyzer::new(Config::default());
+            for (i, name) in names[..inputs].iter().enumerate() {
+                a.feed_named(log([0, 420, 1100][i]).as_bytes(), Side::Incident, name).unwrap();
+            }
+            let r = a.finish();
+            for format in ALL {
+                for budget in [50, 1000, 8000] {
+                    render(&r, budget, format);
+                }
+                let out = render(&r, 1000, format);
+                if !several {
+                    assert!(
+                        out.contains("Nothing was logged for 3.7h") && !out.contains("No file has"),
+                        "{names:?} {out}"
+                    );
+                } else if inputs == 3 {
+                    assert!(out.contains("No file has a time from"), "{names:?} {out}");
+                }
+            }
+        }
+    }
+}

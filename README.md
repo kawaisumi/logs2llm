@@ -108,6 +108,7 @@ Other files: 24 without errors, 310522 events.
   three minutes of each other are listed together. It is a hint where to look: it says nothing about which one caused the
   others, and `could be chance` marks a coincidence that unrelated errors would also produce.
   When unrelated files fail mostly in the same busy hours, a link without that mark can still be chance.
+  A file that holds nothing but one burst of errors has no usual rate, and can be missing here.
   A failure that only one file logs is not listed here, but among the errors below.
 - **Gaps between files.** When one file ends and the next begins much later: `No file has a time from ... to ... (2.0h):
   app.log.1 ends, app.log begins.` A single file that falls silent while others go on is not reported.

@@ -113,4 +113,4 @@ Name the test in the rule. Each rule below came from a real bug.
     clocks with and without a zone or a year are not compared. What was left out or not compared is said. Tests:
     `files.rs::the_time_between_two_files_is_no_pause`, `a_gap_between_two_files_is_named`,
     `files_that_fail_all_the_time_are_not_forgotten`, `a_large_file_does_not_hide_a_small_one`,
-    `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.
+    `inputs_without_names_are_one_log`, `what_was_not_compared_is_admitted`, `unread_files_are_named_in_every_report`, `notations_of_time_do_not_matter`.
