@@ -2024,7 +2024,10 @@ fn is_directory(s: &[u8], from: usize) -> bool {
     let end = from + s[from..].iter().take_while(|b| path(b)).count();
     s[from..].starts_with(b"/")
         && s[from..end].iter().filter(|b| **b == b'/').count() > 1
-        && (end == s.len() || s[end] <= b' ' || ends_here(s, end) || before_break(&s[end..]).is_empty())
+        && (end == s.len()
+            || s[end] <= b' '
+            || ends_here(s, end)
+            || before_break(&s[end..s.len().min(end + LOOK)]).is_empty())
 }
 
 /// Whether "pass" is the verdict of a test runner. Each accepted form is one

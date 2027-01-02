@@ -923,8 +923,20 @@ fn time_grows_linearly() {
         "sig",
         "pass",
     ];
-    let ends =
-        ["K=a, ", "K: a; ", "K=a\" ", "K: a b, ", "K: \"a ", "\"K: a ", "K: | # ", "K: the ", "K: null, ", "K: [a, "];
+    let ends = [
+        "K=a, ",
+        "K: a; ",
+        "K=a\" ",
+        "K: a b, ",
+        "K: \"a ",
+        "\"K: a ",
+        "K: | # ",
+        "K: the ",
+        "K: null, ",
+        "K: [a, ",
+        "K=//\"[",
+        "K://a\"=",
+    ];
     let named = NAMES.iter().chain(&kinds).flat_map(|name| ends.iter().map(move |s| fill(s, name, "a")));
     let units = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ");
     // Without a space: a run that is no secret, and looks like the start of one at every sign.
@@ -945,6 +957,8 @@ fn time_grows_linearly() {
         "{name:\\\\n%a",
         "name=\\a\\a\\a\\a\\a\\a\\a\\a\\avalue=",
         "key=/GetOrder1History2ById3ForUser4Cookie=\"a",
+        "-eyJ=\"a =': [PWD://",
+        "PWD=/a/b'",
     ];
     let units: Vec<String> = units.chain(pem).chain(solid.map(String::from)).collect();
     let named: Vec<String> = named.collect();
