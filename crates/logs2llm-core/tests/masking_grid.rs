@@ -922,6 +922,9 @@ fn time_grows_linearly() {
         "pin",
         "sig",
         "pass",
+        "_auth",
+        "AUTH",
+        "value",
     ];
     let ends = [
         "K=a, ",
@@ -934,6 +937,9 @@ fn time_grows_linearly() {
         "K: the ",
         "K: null, ",
         "K: [a, ",
+        "K={",
+        "K=[",
+        "\"K\":{",
         "K=//\"[",
         "K://a\"=",
     ];
@@ -1431,4 +1437,51 @@ fn fields_of_a_hidden_message_stay_hidden() {
             }
         }
     }
+}
+
+/// Base64 ends with `=`, and the letters in front of it can be the name of a secret: `Zq8vR2/k=`. That name belongs to
+/// the value. Long random values find the ends that nobody thought of.
+#[test]
+fn a_random_value_that_ends_like_a_name_stays_hidden() {
+    let mut x = std::env::var("LOGS2LLM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(7u64) << 1 | 1;
+    let mut dice = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x >> 8) as usize % n
+    };
+    let text = |dice: &mut dyn FnMut(usize) -> usize, n: usize, signs: &[u8; 2]| -> String {
+        let all = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        (0..n).map(|_| dice(64)).map(|k| all.get(k).copied().unwrap_or_else(|| signs[k - 62]) as char).collect()
+    };
+    let ends = ["k", "K", "pw", "Pw", "pwd", "PWD", "key", "Key", "apiKey", "token", "value", "name", "secret", ""];
+    let behind = ["&lang=en", " HTTP/1.1", "", "\n  at x", "\"", "', b", ", b=1", ": failed", "; a=1", ")", " key: a"];
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for signs in [b"+/", b"-_"] {
+        for end in ends {
+            for joint in ["/", "+", "-", "_", ".", "", "@", "!", "%", "~"] {
+                for pad in ["=", "==", ""] {
+                    for rest in behind {
+                        for front in ["GET /x?token=", "login password: ", "DB_PASSWORD="] {
+                            let n = 8 + dice(24);
+                            let value = format!("Zq8v{}{joint}{end}{pad}", text(&mut dice, n, signs));
+                            let line = format!("{front}{value}{rest}");
+                            let out = logs2llm_core::redact::redact(line.as_bytes());
+                            let out = String::from_utf8_lossy(&out).replace("<REDACTED>", "\0");
+                            count += 1;
+                            // What is shown behind the mark begins with a sign that is not in the value.
+                            let shown = out.strip_prefix(front).and_then(|o| o.strip_prefix('\0'));
+                            if shown.is_none_or(|o| {
+                                o.chars().next().is_some_and(|c| !rest.trim_start_matches(':').starts_with(c))
+                            }) {
+                                wrong.push(format!("{line:?} -> {out:?}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} of {count} are wrong:\n{}", wrong.len(), wrong[..wrong.len().min(25)].join("\n"));
 }

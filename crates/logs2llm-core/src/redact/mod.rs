@@ -1423,7 +1423,6 @@ fn auth_value(s: &[u8], lead: usize, i: usize, end: usize) -> Option<(usize, usi
         return None;
     }
     let (start, stop) = value_after(s, lead, end, b"_auth")?;
-    // An object of settings has names of its own.
     (!harmless(&s[start..stop]) && !matches!(s[start], b'{' | b'[')).then_some((start, stop))
 }
 
@@ -1668,6 +1667,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         }
     }
     let first = *s.get(j)?;
+    // An object of settings has names of its own. Decided before it is read to its end.
+    if key == b"_auth" && matches!(first, b'{' | b'[') {
+        return None;
+    }
     let lower = key.to_ascii_lowercase();
     let whole_header = holds_header(key);
     if s[j..].starts_with(b"<REDACTED") {
@@ -2247,6 +2250,21 @@ fn next_name(s: &[u8], from: usize, end: usize) -> Option<usize> {
             let secret = is_secret_key(name) || key && is_secret_key(&s[at.min(to)..end + 4]);
             let member = is_value(name) || is_name(name);
             if !(separated && (secret || member) || name.starts_with(b"--") && secret) {
+                return None;
+            }
+            // Random text ends like a name, too: `Zq8vR2/k=` and `Zq8vR2_pwd=` are padded base64. A name has a value,
+            // and stands behind something that separates it. Otherwise it is hidden as a part of this value.
+            let padded = signs > 0 && to + signs == end && s[to..end].iter().all(|b| *b == b'=');
+            if padded && s.get(end).is_some_and(|b| *b > b' ') {
+                return None;
+            }
+            let sigils = s[from..at].iter().rev().take(2).take_while(|b| matches!(b, b'$' | b'@')).count();
+            let apart = match &s[from..at - sigils] {
+                [] => !padded && !looks_secret(name),
+                [.., b'\\', b'n' | b'r' | b't'] => true,
+                [.., b] => b"\"'`\\<>{}[](),;&|".contains(b),
+            };
+            if !apart {
                 return None;
             }
             at
