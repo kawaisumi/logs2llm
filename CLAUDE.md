@@ -140,3 +140,11 @@ Name the test in the rule. Each rule below came from a real bug.
     encodings (`\/`, `%2F`, `%252F`) go into `masking_grid.rs::random_values_without_a_secret_name`, the closest harmless text, such as
     paths of an API, into `redact::tests::useful_text_survives`. Measure leaks on thousands of random values, each in an input of its
     own: 3.5% of short ones got through because of a leading `/`, and a report over all of them shows too few to notice.
+29. **The dimensions of the masking grid are tested with each other, not only one by one.** Notation, layout, wrapper, neighbors and
+    long lines had each passed alone. A new one goes into the lists, and the random test combines it with the rest. Before a
+    release, run it with new seeds (`LOGS2LLM_SEED`).
+    Escaped text needs no rules of its own: `redact::decoded` searches what it stands for with the same code as plain text. Do
+    not write another `escaped_…` function for a notation. Tests: `masking_grid.rs::combinations_of_everything_stay_hidden`,
+    `a_value_below_its_name_in_escaped_text`, and for the other direction `ordinary_text_stays_when_it_is_escaped`.
+30. **A block of lines may not end where a name or a value is still open**, whatever limit ends it. Test lines longer than every limit, too.
+    Tests: `masking_grid.rs::a_block_never_ends_between_a_name_and_its_value`, `long_lines_keep_their_neighbors`.

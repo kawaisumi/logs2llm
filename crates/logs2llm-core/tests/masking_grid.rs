@@ -236,6 +236,11 @@ const LAYOUTS: &[&str] = &[
     "- value: V\n  name: K",
     "  - name: K\n    value: V",
     "[\n  \"--K\",\n  \"V\"\n]",
+    "- name: K\n  value: |\n    V",
+    "name: K\nvalue: V",
+    "name: K\nvalue: |\n  V",
+    "name: K\nvalue:\n  V",
+    "- name: K\n  value: [\n    \"V\"\n  ]",
 ];
 
 /// What a log writer or a container tool adds to each line.
@@ -877,6 +882,19 @@ fn time_grows_linearly() {
         "K=\"\"\"",
         "K: Some(\"",
         "K: a b=",
+        "K: |\\n  ",
+        "K:\\n  - a",
+        "\\nvalue: ",
+        "\\n  value: a\\n  name: ",
+        "- name: a\\n  value: |\\n    b\\n",
+        "K: null\\n",
+        "K=1}\\n",
+        "auth: ok\\n",
+        "K:\\na b",
+        "K=a\\nb: ",
+        "'K: a\\n",
+        "b'a\\n' ",
+        "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1eF3hJ5kL7nP9rS1uV3xY5zA7cD9fG1iK3m\\n",
         "&amp;",
         "\\x22",
     ];
@@ -1035,4 +1053,293 @@ fn ordinary_lines_stay() {
         }
         assert_eq!(original.lines().count(), log.lines().count());
     }
+}
+
+/// The log with lines too long to be handled as usual. What is added stands behind the text of a line, or in front.
+fn long(log: &str, bytes: usize, behind: bool) -> String {
+    let fill: String = (0..bytes / 6).map(|i| format!(" w{:04}", i % 10_000)).collect();
+    log.lines().map(|l| if behind { format!("{l} #{fill}\n") } else { format!("{fill} {l}\n") }).collect()
+}
+
+/// Long runs of lines are searched in blocks. Wherever a pair stands in them, in both orders.
+#[test]
+fn a_block_never_ends_between_a_name_and_its_value() {
+    let secret = ["Kx7", "vQ2mPz9"].concat();
+    let pairs = [
+        format!("- name: DB_PASSWORD\n  value: {secret}\n"),
+        format!("- value: {secret}\n  name: DB_PASSWORD\n"),
+        format!("password:\n  {secret}\n"),
+    ];
+    for pair in &pairs {
+        for at in 0..140 {
+            let log = format!("{}{pair}{}", "  - item: x\n".repeat(at), "  - item: y\n".repeat(20));
+            for (i, out) in outputs(&log).iter().enumerate() {
+                assert!(!out.contains(&secret), "{at} lines before {pair}output {i}:\n{out}");
+            }
+        }
+    }
+}
+
+/// Long lines go through other limits than short ones, and they all have to keep a pair together.
+#[test]
+fn long_lines_keep_their_neighbors() {
+    let secret = ["Kx7", "vQ2mPz9"].concat();
+    let layouts = [
+        "db_password:\n  \"V\"",
+        "- name: DB_PASSWORD\n  value: V",
+        "- value: V\n  name: DB_PASSWORD",
+        "{\n \"password\":\n \"V\",\n \"x\": 1\n}",
+        "export TOKEN=\\\nV",
+    ];
+    for bytes in [900, 1_500, 5_000, 17_000, 40_000] {
+        for layout in layouts {
+            for before in [0, 1, 15, 31, 32, 33, 47] {
+                let log =
+                    long(&format!("{}{}", "  - item: x\n".repeat(before), layout.replace('V', &secret)), bytes, true);
+                // Only the line of the value is long, then all lines of the value and around it.
+                let one: String = log
+                    .lines()
+                    .map(|l| match l.contains(&secret) {
+                        true => format!("{l}\n"),
+                        false => format!("{}\n", l.split(" #").next().unwrap()),
+                    })
+                    .collect();
+                let around: String = log
+                    .lines()
+                    .map(|l| match l.contains("item") || l.contains(&secret) {
+                        true => format!("{l}\n"),
+                        false => format!("{}\n", l.split(" #").next().unwrap()),
+                    })
+                    .collect();
+                for log in [one, around] {
+                    for out in outputs(&log) {
+                        assert!(!out.contains(&secret), "{bytes}, {before} lines before {layout}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// In a log too large to be printed whole, next to lines that look like a part of the secret and are none.
+#[test]
+fn every_layout_beside_ordinary_lines() {
+    let (mut leaks, mut n) = (Vec::new(), 0);
+    let fill_up = "w1 ".repeat(6000);
+    for (l, layout) in LAYOUTS.iter().enumerate() {
+        for (b, before) in
+            ["", "key0: v\n", "value: 3\n", "name: x\n", "- name: LOG\n", "k = \"v\"\n"].iter().enumerate()
+        {
+            for after in ["", "value: 4\n", "},\n", "]\n"] {
+                let name = format!("{}{}", PREFIXES[(l + b) % 10], NAMES[(l * 3 + b * 5) % NAMES.len()]);
+                let log = format!("{before}{}\n{after}done {fill_up}\n", fill(layout, &name, "leakzq"));
+                n += 1;
+                if let Some(k) = outputs(&log).iter().position(|o| o.contains("leakzq")) {
+                    leaks.push(format!("{before:?} {:?} {after:?} in output {k}", fill(layout, &name, "V")));
+                }
+            }
+        }
+    }
+    fail_on(leaks, n);
+}
+
+/// A text with line breaks in one line, as JSON and debug output write it, with something in front or not.
+#[test]
+fn a_value_below_its_name_in_escaped_text() {
+    let secret = ["Kx7", "vQ2mPz9"].concat();
+    let (mut leaks, mut lost, mut n) = (Vec::new(), Vec::new(), 0);
+    let layouts = [
+        "K:\n  V",
+        "K:\n  V\n",
+        "K:\n  - V",
+        "K:\n- V\n",
+        "K:\n  - a\n  - V\nb: 1",
+        "cfg:\n  K:\n    V\n  b: 1",
+        "K:\n  \"V\"\nx",
+        "K =\r\n  V",
+        "K: |\n  V\n",
+        "K: >-\n  a b\n  V\nb: 1",
+        "- name: K\n  value: V",
+        "- name: K\n  value: V\n",
+        "- name: LOG\n  value: a\n- name: K\n  value: V\n- name: b\n  value: c\n",
+        "env:\n  - name: K\n    type: a\n    value: \"V\"\n",
+        "- value: V\n  name: K\n",
+        "name: K\nvalue: V\n",
+        "name: K\r\nvalue: V\r\n",
+        "- name: K\n  value: |\n    V\n",
+        "- name: K\n  value:\n    V\n",
+    ];
+    let fronts = ["", "web-1  | ", "2026-03-01T00:00:01Z INFO ", "ERROR got ", "x=1 "];
+    let wraps = ["{\"msg\":@}", "rendered: @", "msg=@", "{\"a\":{\"b\":@},\"c\":1}", "[@, 1]"];
+    for name in ["password", "DB_PASSWORD", "api_key", "secrets", "access_tokens"] {
+        for layout in layouts {
+            for front in fronts {
+                for wrap in wraps {
+                    for times in [1, 2] {
+                        let write = |value: &str| {
+                            let mut text = layout.replace('K', name).replace('V', value);
+                            for _ in 0..times {
+                                text = serde_json::to_string(&text).unwrap();
+                            }
+                            format!("{front}{}\n{front}done\n", wrap.replace('@', &text))
+                        };
+                        n += 1;
+                        let log = write(&secret);
+                        if let Some(k) = outputs(&log).iter().position(|o| o.contains(&secret)) {
+                            leaks.push(format!("{log:?} in output {k}"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for text in [
+        r#"ERROR x "invalid token:\n  try again later""#,
+        r#"ERROR x "bad credentials:\n  user: bob""#,
+        r#"ERROR x "token:\n  host: bob""#,
+        r#"ERROR x "no api key:\nset one for bob""#,
+        r#"ERROR x "Invalid token:\n    at bob.js:3""#,
+        r#"ERROR x "- name: LOG\n  value: bob\n- name: DB_PASSWORD\n  value: a1\n""#,
+        r#"ERROR x "- name: DB_PASSWORD\n  value: a1\n- name: LOG\n  value: bob\n""#,
+        r#"ERROR x "- value: bob\n  name: LOG\n- value: a1\n  name: DB_PASSWORD\n""#,
+    ] {
+        if !outputs(text).iter().all(|o| o.contains("bob") || o.contains("try again later")) {
+            lost.push(text.to_string());
+        }
+    }
+    fail_on(leaks, n);
+    fail_on(lost, 8);
+}
+
+/// Every dimension of this file with every other, drawn at random: the notations, one to four secrets next to each other
+/// with harmless settings between them, how they are joined, what the text stands in, how often it is escaped, where in
+/// a block it begins, and how long the lines beside it are. Each dimension alone had passed when a combination leaked.
+/// The seed is fixed. `LOGS2LLM_SEED` looks elsewhere.
+#[test]
+fn combinations_of_everything_stay_hidden() {
+    let seed = std::env::var("LOGS2LLM_SEED").ok().and_then(|s| s.parse().ok()).unwrap_or(1u64);
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let mut dice = move |n: usize| {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        (x % n as u64) as usize
+    };
+    let harmless =
+        ["user: bob", "region = eu", "retries=3", "- name: LOG\n  value: debug", "{\"a\": 1}", "debug", "", "a b c"];
+    let joins = ["\n", "\n", "\n", "\r\n", "\n\n", "\t", ", ", "; ", " "];
+    let wraps = [
+        "@",
+        "{\"msg\":\"@\"}",
+        "rendered: \"@\"",
+        "config='@'",
+        "[\"@\", 1]",
+        "{\"a\":{\"b\":\"@\"},\"c\":1}",
+        "got b'@'",
+    ];
+    let (mut leaks, mut all) = (Vec::new(), if cfg!(debug_assertions) { 3_000 } else { 30_000 });
+    let count = all;
+    while all > 0 {
+        all -= 1;
+        let mut parts: Vec<String> = Vec::new();
+        let secrets = 1 + dice(4);
+        for k in 0..secrets {
+            if dice(4) == 0 {
+                parts.push(harmless[dice(harmless.len())].into());
+            }
+            let form = if dice(3) == 0 { LAYOUTS[dice(LAYOUTS.len())] } else { STYLES[dice(STYLES.len())] };
+            let name = format!("{}{}", PREFIXES[dice(PREFIXES.len())], NAMES[dice(NAMES.len())]);
+            parts.push(fill(form, &name, &format!("leak{k}zq")));
+        }
+        if dice(3) == 0 {
+            parts.push(harmless[dice(harmless.len())].into());
+        }
+        // Without a line break, only what fits into one line can be joined.
+        let mut text = parts.join(joins[dice(if parts.iter().any(|p| p.contains('\n')) { 5 } else { joins.len() })]);
+        let wrap = wraps[dice(wraps.len())];
+        // As Python does.
+        let wrap = if text.contains('\'') { wrap.replace('\'', "\"") } else { wrap.to_string() };
+        let times = if wrap == "@" { 0 } else { 1 + dice(3) };
+        for _ in 0..times {
+            let quoted = serde_json::to_string(&text).unwrap();
+            text = quoted[1..quoted.len() - 1].to_string();
+        }
+        let text = wrap.replace('@', &text);
+        let (before, after) =
+            (["  - item: x\n", "key0: v\n", "INFO ok\n"][dice(3)].repeat([0, 0, 1, 7, 15, 33][dice(6)]), dice(6));
+        let long = |n: usize| if n < 2 { format!("done {}\n", "w1 ".repeat([1_000, 7_000][n])) } else { String::new() };
+        // A line with a time of its own is an entry of its own.
+        let writer = if dice(2) == 0 { "" } else { WRITERS[dice(6)].0 };
+        // The last frame is a log writer, too.
+        let front = FRAMES[dice(FRAMES.len() - usize::from(!writer.is_empty()))].0;
+        let log = format!("{before}{writer}{text}\n{}", long(after));
+        let log: String = log.lines().map(|l| format!("{front}{l}\n")).collect();
+        if let Some(k) = outputs(&log).iter().position(|o| (0..secrets).any(|k| o.contains(&format!("leak{k}zq")))) {
+            let short: String = log.chars().take(400).collect();
+            leaks.push(format!("{short:?} in output {k}"));
+        }
+    }
+    fail_on(leaks, count);
+}
+
+/// The other direction: what stays in plain text stays when it is escaped, alone and beside a secret.
+#[test]
+fn ordinary_text_stays_when_it_is_escaped() {
+    let redact = |s: &str| String::from_utf8_lossy(&logs2llm_core::redact::redact(s.as_bytes())).into_owned();
+    let escape = |text: &str, times: usize| {
+        (0..times).fold(text.to_string(), |t, _| {
+            let quoted = serde_json::to_string(&t).unwrap();
+            quoted[1..quoted.len() - 1].to_string()
+        })
+    };
+    let wraps = ["{\"msg\":\"@\"}", "rendered: \"@\"", "msg=\"@\" n=1", "[\"@\", 1]"];
+    let mut texts: Vec<String> = Vec::new();
+    let lines: Vec<&str> = include_str!("ordinary_lines.txt").lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        texts.push(format!("{line}\n{}", lines[(i * 7 + 3) % lines.len()]));
+        texts.push(format!("user: bob\n{line}\nregion = eu\n"));
+    }
+    for (i, form) in STYLES.iter().chain(LAYOUTS).enumerate() {
+        for (k, name) in HARMLESS.iter().enumerate() {
+            let next = STYLES[(i * 3 + k) % STYLES.len()];
+            texts.push(format!("{}\n{}", fill(form, name, "eu-west"), fill(next, "region", "b1")));
+        }
+    }
+    let (mut lost, mut n) = (Vec::new(), 0);
+    // Behind a name at the very end, the quote that closes the text looks like one that opens a value. And a single
+    // word may be a password that begins with a backslash.
+    let unclear = |t: &str| t.ends_with(':') || t.contains("credentials:\nOLDPWD");
+    for text in texts.iter().filter(|t| redact(t) == **t && !unclear(t)) {
+        for wrap in wraps {
+            for times in 1..4 {
+                let line = wrap.replace('@', &escape(text, times));
+                n += 1;
+                let clean = redact(&line);
+                if clean != line {
+                    lost.push(format!("{line}  ->  {clean}"));
+                }
+            }
+        }
+    }
+    // Beside a secret, in both orders. A value without quotes may take the next name with it, not its value.
+    // A quote inside of a value that never closes takes the rest of its line, and that is the whole text here.
+    for (i, form) in STYLES.iter().chain(LAYOUTS).enumerate().filter(|f| !f.1.contains("(\")")) {
+        let secret = fill(form, NAMES[i % NAMES.len()], "leakzq");
+        for text in
+            [format!("host: db7\n{secret}\nregion: zurich\n"), format!("{secret}\n\nERROR disk zurich db7 is full")]
+        {
+            let plain = redact(&text);
+            for word in ["db7", "zurich"].iter().filter(|w| plain.contains(**w)) {
+                for wrap in wraps {
+                    let line = wrap.replace('@', &escape(&text, 1));
+                    n += 1;
+                    let clean = redact(&line);
+                    if !clean.contains(word) {
+                        lost.push(format!("{word}: {line}  ->  {clean}"));
+                    }
+                }
+            }
+        }
+    }
+    fail_on(lost, n);
 }

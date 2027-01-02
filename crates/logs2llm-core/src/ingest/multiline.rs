@@ -69,11 +69,13 @@ pub struct Grouper {
     year: i32,
     line_no: u64,
     ansi: Vec<u8>,
-    /// The line before, if it was neither a log line of its own nor long.
+    /// The line before, at most `MAX_TEXT` of it.
     before: Vec<u8>,
     /// Indentation of the line that opened a structure below the name of a secret, and
     /// how many lines it has so far.
     secret: Option<(usize, usize)>,
+    /// The same for a value below a line whose name stands in the line before: "name: PASSWORD", "value: |".
+    below: Option<(usize, usize)>,
     /// The message of the event is still to come, on the next line.
     announced: bool,
     /// The last line that was only a file name. Linters list findings below it.
@@ -109,6 +111,7 @@ impl Grouper {
             ansi: Vec::new(),
             before: Vec::new(),
             secret: None,
+            below: None,
             announced: false,
             listed: Vec::new(),
         }
@@ -222,13 +225,30 @@ impl Grouper {
         // The name of a secret can stand on the line before its value. Indented lines
         // are joined to their event and searched together with it.
         let mut before = std::mem::take(&mut self.before);
+        if let Some((own, lines)) = self.below.take() {
+            let h = text::parse(line.trim_ascii_start(), &mut { 2000 });
+            let deeper = indent(line) > own && !line.trim_ascii().is_empty();
+            if deeper && lines < MAX_SECRET_LINES && h.ts.is_none() && h.msg == 0 && !redact::explains(line) {
+                self.below = Some((own, lines + 1));
+                return self.push_line(&[&line[..indent(line)], redact::REDACTED].concat(), outer_ts, emit);
+            }
+        }
         let mut clean = None;
-        let near = line.len() <= 2000 && line.first().is_some_and(|&b| b > b' ') && !before.is_empty();
+        let near = line.first().is_some_and(|&b| b > b' ') && !before.is_empty();
         if near && redact::may_continue(&before, line) && !opens_key(&before) {
             before.drain(..text::own_text(&before));
             let h = text::parse(line, &mut { 2000 });
             if h.ts.is_none() && h.msg == 0 && h.access.is_none() {
                 clean = redact::redact_lines(&[&before, line]).pop().filter(|c| c != line);
+                // What the line hides by itself is hidden with its event. Hiding "api_keys = [" or "password: |" here would
+                // show the lines below.
+                clean = clean.filter(|c| redact::redact_lines(&[b"", line]).pop().as_ref() != Some(c));
+                let open = line.trim_ascii_end().last().is_some_and(|b| b":|>-+[{(=".contains(b));
+                if open && redact::names_value(line) {
+                    let probe = b"  \"x7Q\"";
+                    let found = redact::redact_lines(&[&before, line, probe]).pop();
+                    self.below = found.is_some_and(|f| f != probe).then_some((0, 0));
+                }
             }
         }
         match &clean {
@@ -237,9 +257,7 @@ impl Grouper {
             None => self.push_line(line, outer_ts, emit),
         }
         before.clear();
-        if line.len() <= 2000 {
-            before.extend_from_slice(line);
-        }
+        before.extend_from_slice(line);
         self.before = before;
     }
 

@@ -223,6 +223,33 @@ const HARMLESS: &[&[u8]] = &[
     b"failed",
     b"the",
 ];
+/// What `auth` is set to when it is no secret.
+const AUTH_KINDS: &[&[u8]] = &[
+    b"ok",
+    b"ldap",
+    b"oauth",
+    b"oauth2",
+    b"basic",
+    b"bearer",
+    b"saml",
+    b"sso",
+    b"enabled",
+    b"disabled",
+    b"success",
+    b"failure",
+    b"plain",
+    b"login",
+    b"cram-md5",
+    b"xoauth2",
+    b"mechanism",
+    b"digest-md5",
+    b"scram-sha-256",
+    b"command",
+    b"password",
+    b"method",
+    b"type",
+    b"error",
+];
 /// Words that start the reason of an error. They say so only when more follows.
 const REASONS: &[&[u8]] = &[
     b"signature",
@@ -587,8 +614,100 @@ fn unescape(s: &[u8]) -> Cow<'_, [u8]> {
 /// With `lines`, every line break stays, and a removal cannot run on over lines
 /// that do not belong to it.
 fn redact_visible(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
+    let mut hits = find_all(s, lines);
+    // What a text in quotes stands for is searched like any other text. Each notation would need a rule
+    // of its own otherwise, and there was always one more.
+    let mut view = decoded(s, None);
+    for _ in 1..VIEWS {
+        let Some((text, at)) = view else { break };
+        hits.extend(find_all(&text, false).into_iter().map(|(a, b, label)| (at[a], at[b], label)));
+        view = decoded(&text, Some(&at));
+    }
+    if let Some((text, at)) = view {
+        hits.extend(find_all(&text, false).into_iter().map(|(a, b, label)| (at[a], at[b], label)));
+    }
+    if hits.is_empty() {
+        return Cow::Borrowed(s);
+    }
+    hits.sort_by_key(|h| h.0);
     let mut out: Vec<u8> = Vec::new();
     let mut copied = 0; // s[..copied] is already in `out`
+    for (start, end, label) in hits {
+        if end <= copied {
+            continue;
+        }
+        if start >= copied {
+            out.extend_from_slice(&s[copied..start]);
+            out.extend_from_slice(label);
+        }
+        let start = start.max(copied);
+        if lines {
+            for _ in memchr::memchr_iter(b'\n', &s[start..end]) {
+                out.push(b'\n');
+                out.extend_from_slice(SWALLOWED);
+            }
+        }
+        copied = end;
+    }
+    out.extend_from_slice(&s[copied..]);
+    Cow::Owned(out)
+}
+
+/// How often a text can be escaped and is still searched as what it stands for.
+const VIEWS: usize = 3;
+
+/// The text that `s` stands for, where it is escaped, and the position in the first text of each byte of it.
+/// A string in quotes stands on lines of its own. `None` when nothing is escaped.
+fn decoded(s: &[u8], before: Option<&[usize]>) -> Option<(Vec<u8>, Vec<usize>)> {
+    let escape = |p: usize| matches!(s.get(p + 1), Some(b'n' | b'r' | b't' | b'"' | b'\'' | b'\\' | b'/'));
+    if !memchr::memchr_iter(b'\\', s).any(escape) {
+        return None;
+    }
+    let (mut out, mut at) = (Vec::with_capacity(s.len()), Vec::with_capacity(s.len() + 1));
+    let position = |i: usize| before.map_or(i, |b| b[i]);
+    // In "don't" or `&'static`, but not in `b'x'`.
+    let inner = |i: usize| {
+        let letter = |p: usize| s.get(p).is_some_and(u8::is_ascii_alphanumeric);
+        i > 0 && letter(i + 1) && (s[i - 1] == b'&' || i > 1 && letter(i - 1) && letter(i - 2))
+    };
+    // Whether a quote was opened that stays as it is.
+    let mut open = false;
+    // Each text between two quotes is read once.
+    let wraps = |i: usize| {
+        let mut signs = memchr::memchr2_iter(b'\\', b'\'', &s[i + 1..]).map(|p| i + 1 + p);
+        signs.find(|&p| s[p] == b'\'' || escape(p)).is_some_and(|p| s[p] == b'\\')
+    };
+    let mut i = 0;
+    while i < s.len() {
+        // `\\r\\n` is one line break, as in a file.
+        i += if s[i..].starts_with(b"\\r\\n") { 2 } else { 0 };
+        at.push(position(i));
+        let (b, n) = match s[i] {
+            b'\\' if escape(i) => match s[i + 1] {
+                b'n' => (b'\n', 2),
+                b'r' => (b'\r', 2),
+                b't' => (b'\t', 2),
+                b => (b, 2),
+            },
+            b'"' => (b'\n', 1),
+            b'\'' if !inner(i) && !std::mem::take(&mut open) => {
+                // Only around an escaped text: `('a', 'b')` is a part of it.
+                open = !wraps(i);
+                (if open { b'\'' } else { b'\n' }, 1)
+            }
+            b => (b, 1),
+        };
+        out.push(b);
+        i += n;
+    }
+    at.push(position(s.len()));
+    Some((out, at))
+}
+
+/// Everything in `s` that has to go, in order.
+fn find_all(s: &[u8], lines: bool) -> Vec<Hit> {
+    let mut hits = Vec::new();
+    let mut copied = 0; // The end of the last one.
     let mut i = 0;
     let mut runs = Runs { lines, ..Runs::default() };
     // Start of the line at `seen`. Looking for it from every secret would take
@@ -608,26 +727,15 @@ fn redact_visible(s: &[u8], lines: bool) -> Cow<'_, [u8]> {
             (start, bounded(s, line, start, end), label)
         });
         match hit {
-            Some((start, end, label)) if end > start.max(copied) => {
-                out.extend_from_slice(&s[copied..start.max(copied)]);
-                out.extend_from_slice(label);
-                if lines {
-                    for _ in memchr::memchr_iter(b'\n', &s[start.max(copied)..end]) {
-                        out.push(b'\n');
-                        out.extend_from_slice(SWALLOWED);
-                    }
-                }
+            Some((start, end, label)) if end > start => {
+                hits.push((start, end, label));
                 copied = end;
                 i = end;
             }
             _ => i += 1,
         }
     }
-    if copied == 0 && out.is_empty() {
-        return Cow::Borrowed(s);
-    }
-    out.extend_from_slice(&s[copied..]);
-    Cow::Owned(out)
+    hits
 }
 
 /// Cuts a removal at the first line that `explains`.
@@ -1089,7 +1197,7 @@ fn command_flag(s: &[u8], i: usize) -> Option<(usize, usize)> {
     let word = |at: usize| (at, at + s[at..].iter().take_while(|&&b| b > b' ' && b != b'"' && b != b'\'').count());
     for flag in [&b"-u"[..], b"--user", b"--proxy-user", b"-U"] {
         if let Some((a, b)) = rest.strip_prefix(flag).and_then(|_| argument(s, i + flag.len())).map(word) {
-            let colon = memchr::memchr(b':', &s[a..b])?;
+            let colon = memchr::memchr(b':', before_break(&s[a..b]))?;
             return (a + colon + 1 < b).then_some((a, b));
         }
     }
@@ -1169,7 +1277,11 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
     // "\napi_key=x" with an escaped line break: the "n" is not part of the name.
     let escaped =
         || start > 0 && s[start - 1] == b'\\' && matches!(s[start], b'n' | b'r' | b't') && is_secret_key(&key[1..]);
-    let secret = known
+    // "\nstop_tokens": without the "n" it counts something.
+    let counts = || {
+        start > 0 && s[start - 1] == b'\\' && s[start] == b'n' && key.ends_with(b"tokens") && !is_secret_key(&key[1..])
+    };
+    let secret = known && !counts()
         || escaped()
         || in_query && QUERY_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
         || key.eq_ignore_ascii_case(b"IDENTIFIED")
@@ -1181,7 +1293,7 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
                 || tag_names_secret(s, i)
                 || line_names_secret(s, i));
     if secret {
-        value_after(s, lead, end, key)
+        value_after(s, lead, end, if escaped() { &key[1..] } else { key })
     } else {
         random_value(s, end, key)
     }
@@ -1241,38 +1353,14 @@ fn random_value(s: &[u8], key_end: usize, key: &[u8]) -> Option<(usize, usize)> 
 /// `"auth":"x"` of Docker, `_auth=x` of npm, `AUTH PLAIN x` of SMTP and
 /// `"AUTH" "x"` of Redis. The bare word is too common to be a secret name.
 fn auth_value(s: &[u8], lead: usize, i: usize, end: usize) -> Option<(usize, usize)> {
-    const KINDS: &[&[u8]] = &[
-        b"ok",
-        b"ldap",
-        b"oauth",
-        b"oauth2",
-        b"basic",
-        b"bearer",
-        b"saml",
-        b"sso",
-        b"enabled",
-        b"disabled",
-        b"success",
-        b"failure",
-        b"plain",
-        b"login",
-        b"cram-md5",
-        b"xoauth2",
-        b"mechanism",
-        b"digest-md5",
-        b"scram-sha-256",
-        b"command",
-        b"password",
-        b"method",
-        b"type",
-        b"error",
-    ];
     let key = &s[i..end];
     if !key.eq_ignore_ascii_case(b"auth") {
         return None;
     }
     let harmless = |v: &[u8]| {
-        v.is_empty() || v.starts_with(b"<REDACTED") || KINDS.iter().chain(HARMLESS).any(|k| v.eq_ignore_ascii_case(k))
+        v.is_empty()
+            || v.starts_with(b"<REDACTED")
+            || AUTH_KINDS.iter().chain(HARMLESS).any(|k| v.eq_ignore_ascii_case(k))
     };
     let quoted = lead > 0 && s[lead - 1] == b'"';
     if key == b"AUTH" {
@@ -1314,11 +1402,11 @@ fn line_names_secret(s: &[u8], i: usize) -> bool {
     }
     let names = |at: usize| {
         let line = entry(at);
-        let Some(colon) = line.iter().take(16).position(|&b| b == b':') else { return false };
+        let Some(colon) = name_key(line) else { return false };
         let trim = |s: &[u8]| -> Vec<u8> {
             s.iter().copied().filter(|b| !matches!(b, b'"' | b'\'' | b',' | b' ')).take(97).collect()
         };
-        is_name(&trim(&line[..colon])) && is_secret_key(&trim(&line[colon + 1..]))
+        is_secret_key(&trim(&line[colon + 1..]))
     };
     let opens = |at: usize| s[at..].trim_ascii_start().starts_with(b"- ");
     let mut at = start;
@@ -1342,6 +1430,19 @@ fn line_names_secret(s: &[u8], i: usize) -> bool {
         }
     }
     false
+}
+
+/// The colon of `name: x`, also behind a logger: `shop.Svc - name: x`. Not in a sentence: `the user name: x`.
+fn name_key(line: &[u8]) -> Option<usize> {
+    let near = &line[..line.len().min(300)];
+    memchr::memchr_iter(b':', near).find(|&c| {
+        let before = near[..c].trim_ascii_end();
+        let n = before.iter().rev().take(16).take_while(|b| wordy(**b) || matches!(b, b'"' | b'\'')).count();
+        let (front, key) = before.split_at(before.len() - n);
+        let quoted = |b: &u8| matches!(b, b'"' | b'\'');
+        let key = key.split(quoted).find(|k| !k.is_empty()).unwrap_or_default();
+        is_name(key) && ends_a_front(front)
+    })
 }
 
 /// `{"name":"password","value":` with `before` ending just ahead of `value`.
@@ -1455,6 +1556,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         if s[j..].starts_with(b"%22") {
             j += 3;
         }
+        // A header has several words: `Authorization:\\nBasic x`.
+        if s[j - 1] == b':' && !holds_header(key) && line_follows(s, j) {
+            return None;
+        }
         if s.get(j) == Some(&b'\n') {
             match value_below(s, i, j + 1, matches!(before, Some(b'"' | b'\''))) {
                 Below::At(at) => j = at,
@@ -1521,9 +1626,20 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     }
     let first = *s.get(j)?;
     let lower = key.to_ascii_lowercase();
-    let whole_header = lower.ends_with(b"cookie") || lower.ends_with(b"cookies") || lower.ends_with(b"authorization");
+    let whole_header = holds_header(key);
     if s[j..].starts_with(b"<REDACTED") {
         return None;
+    }
+    // "token: null\\nhost: x", "{\"audio_tokens\": 80}\\nhost: x": decided before the value is read to its end.
+    let near = &s[j..s.len().min(j + LOOK)];
+    let head = before_break(near);
+    let closing = head.iter().rev().take_while(|b| **b == b'}').count();
+    let head = &head[..head.len() - closing];
+    if near.len() > head.len() && !head.is_empty() && near[head.len() + closing..].starts_with(b"\\") {
+        let auth = key == b"_auth" && AUTH_KINDS.iter().any(|k| head.eq_ignore_ascii_case(k));
+        if auth || no_secret(&lower, head) {
+            return None;
+        }
     }
     // Looked up only when needed: from every key it would take quadratic time.
     let line_end = || memchr::memchr(b'\n', &s[j..]).map_or(s.len(), |p| j + p);
@@ -1582,7 +1698,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         }
     } else if phrase && !HARMLESS[..HARMLESS.len() - 1].contains(&&s[j..unquoted_end(s, j)]) {
         // Not `line_end`: a line can hold many short phrases.
-        let words = s[j..].iter().take_while(|b| !matches!(b, b'\n' | b',' | b';' | b'"' | b'\'' | b'`')).count();
+        let words = phrase_end(s, j) - j;
         // "a,b" is one passphrase.
         (j + words).max(unquoted_end(s, j))
     } else {
@@ -1608,21 +1724,21 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         end
     };
     let value = &s[j..end.min(s.len())];
-    let word = value.trim_ascii_end();
-    let word = word.strip_suffix(b".").unwrap_or(word);
-    // sig=11 is a signal.
-    let signal = lower == b"sig" && word.len() <= 2 && word.iter().all(u8::is_ascii_digit);
-    // audio_tokens=1532
-    let count = lower.ends_with(b"tokens") && value.iter().all(|b| b.is_ascii_digit() || b"., []".contains(b));
-    if signal
-        || count
-        || value.is_empty()
-        || word.starts_with(b"<REDACTED")
-        || HARMLESS.iter().any(|h| word.eq_ignore_ascii_case(h))
-    {
+    if value.is_empty() || no_secret(&lower, value.trim_ascii_end()) {
         return None;
     }
     Some((j, j + value.len()))
+}
+
+/// `null`, `expired.`, or a number where none is secret.
+fn no_secret(lower: &[u8], word: &[u8]) -> bool {
+    let word = word.strip_suffix(b".").unwrap_or(word);
+    // sig=11 is a signal.
+    lower == b"sig" && word.len() <= 2 && word.iter().all(u8::is_ascii_digit)
+        // audio_tokens=1532
+        || lower.ends_with(b"tokens") && word.iter().all(|b| b.is_ascii_digit() || b"., []".contains(b))
+        || word.starts_with(b"<REDACTED")
+        || HARMLESS.iter().any(|h| word.eq_ignore_ascii_case(h))
 }
 
 /// Skips what a programming language puts between the separator and the quote:
@@ -1755,7 +1871,11 @@ enum Below {
 /// Whether nothing but a time, a level or a logger can be before the text that
 /// follows: `` or `ERROR:shop.svc:` or `[main] `, unlike the words of a sentence.
 fn ends_a_front(before: &[u8]) -> bool {
-    before.trim_ascii_end().last().is_none_or(|b| matches!(b, b':' | b']' | b'-' | b'#' | b'|'))
+    const LEVELS: [&[u8]; 7] = [b"ERROR", b"WARN", b"WARNING", b"INFO", b"DEBUG", b"FATAL", b"TRACE"];
+    let before = before.trim_ascii_end();
+    let n = before.iter().rev().take(8).take_while(|b| wordy(**b)).count();
+    before.last().is_none_or(|b| matches!(b, b':' | b']' | b'-' | b'#' | b'|'))
+        || LEVELS.contains(&&before[before.len() - n..])
 }
 
 /// The text of a line that begins an entry of a list: behind its last dash, when
@@ -1813,13 +1933,35 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
     Below::List(at + 2, end)
 }
 
+/// Whether the whole header behind this name is secret, not only its first word.
+fn holds_header(key: &[u8]) -> bool {
+    let ends = |w: &[u8]| key.len() >= w.len() && key[key.len() - w.len()..].eq_ignore_ascii_case(w);
+    ends(b"cookie") || ends(b"cookies") || ends(b"authorization")
+}
+
+/// The part of a value in front of an escaped line break.
+fn before_break(value: &[u8]) -> &[u8] {
+    let breaks = |p: &usize| matches!(value.get(p + 1), Some(b'n' | b'r' | b't'));
+    let end = memchr::memchr_iter(b'\\', value).find(breaks).unwrap_or(value.len());
+    &value[..end - value[..end].iter().rev().take_while(|b| **b == b'\\').count()]
+}
+
+/// Whether an escaped line break at `j` begins a line of several words, as in `"Enter password:\n  host: x"`. The
+/// decoded text shows whether that is a value. A single word may be a password that begins with a backslash.
+fn line_follows(s: &[u8], j: usize) -> bool {
+    let signs = s[j..].iter().take(8).take_while(|b| **b == b'\\').count();
+    signs > 0
+        && matches!(s.get(j + signs), Some(b'n' | b'r'))
+        && s[j + signs..].iter().take(LOOK).find(|b| matches!(b, b'\\' | b'"' | b'\'' | b' ' | b'\n')) == Some(&b' ')
+}
+
 /// The shell's `PWD=/srv/app`. In a connection string more settings follow.
 fn is_directory(s: &[u8], from: usize) -> bool {
     let path = |b: &u8| b.is_ascii_lowercase() || matches!(b, b'/' | b'-' | b'_' | b'.');
     let end = from + s[from..].iter().take_while(|b| path(b)).count();
     s[from..].starts_with(b"/")
         && s[from..end].iter().filter(|b| **b == b'/').count() > 1
-        && (end == s.len() || s[end] <= b' ' || ends_here(s, end))
+        && (end == s.len() || s[end] <= b' ' || ends_here(s, end) || before_break(&s[end..]).is_empty())
 }
 
 /// Whether "pass" is the verdict of a test runner. Each accepted form is one
@@ -1827,6 +1969,8 @@ fn is_directory(s: &[u8], from: usize) -> bool {
 fn test_result(s: &[u8], i: usize, end: usize) -> bool {
     let window = i.saturating_sub(LOOK);
     let start = memchr::memrchr(b'\n', &s[window..i]).map_or(window, |p| window + p + 1);
+    let breaks = memchr::memchr_iter(b'\\', &s[start..i]).rfind(|p| s[start + p + 1] == b'n');
+    let start = breaks.map_or(start, |p| start + p + 2).min(i);
     let before = s[start..i].trim_ascii_start();
     let rest = &s[end..];
     let word = |s: &[u8]| s.iter().take(300).take_while(|b| !b.is_ascii_whitespace()).count();
@@ -1945,8 +2089,12 @@ fn attribute(s: &[u8], i: usize, j: usize) -> Option<usize> {
     }
     let tag = &s[j..s.len().min(j + 200)];
     let end = tag.iter().position(|b| matches!(b, b'<' | b'>')).filter(|&e| tag[e] == b'>')?;
-    // <add name="password" value="x"/> has its value in the tag.
-    if end > 0 && tag[end - 1] == b'/' {
+    // <add name="password" value="x"/> and <input name="password" value="x"> have it in the tag.
+    let holds_value =
+        |t: &[u8]| t.windows(6).any(|w| w[..5].eq_ignore_ascii_case(b"value") && matches!(w[5], b'=' | b' '));
+    let front = &s[i.saturating_sub(200)..i];
+    let front = &front[front.iter().rposition(|b| *b == b'<').unwrap_or(0)..];
+    if end > 0 && tag[end - 1] == b'/' || holds_value(&tag[..end]) || holds_value(front) {
         return None;
     }
     Some(child(s, j + end + 1)).filter(|&at| s.get(at).is_some_and(|b| *b != b'<' || s[at..].starts_with(b"<![CDATA[")))
@@ -1963,10 +2111,92 @@ fn tag_names_secret(s: &[u8], i: usize) -> bool {
     member_names_secret(&s[i - open..i + close])
 }
 
+/// End of a value of several words. The name of the next secret does not belong to it, or its value would stay.
+/// Nothing is read twice: the next search begins where this one ends.
+fn phrase_end(s: &[u8], from: usize) -> usize {
+    let mut k = from;
+    while let Some(&b) = s.get(k) {
+        let escaped = b == b'\\' && matches!(s.get(k + 1), Some(b'n' | b'r'));
+        if matches!(b, b'\n' | b',' | b';' | b'"' | b'\'' | b'`') || escaped {
+            break;
+        }
+        let n = s[k..].iter().take_while(|b| wordy(**b)).count();
+        if n == 0 {
+            k += 1;
+            continue;
+        }
+        let rest = &s[k + n..];
+        let rest = rest.strip_prefix(b" ").unwrap_or(rest);
+        // The n of `\\ntoken`.
+        let n_sign = usize::from(s[k - 1] == b'\\' && matches!(b, b'n' | b'r' | b't'));
+        let name = &s[k + n_sign..k + n];
+        // `<input value="x" name="token">` begins with the value.
+        let next = is_secret_key(name) || name.len() > 1 && is_value(name) || n_sign > 0;
+        let signs = s[from..k].iter().rev().take(4).take_while(|b| matches!(b, b'$' | b'@')).count();
+        let flag = s[from..k - signs].ends_with(b"--") || name.starts_with(b"--");
+        if k > from && (flag || matches!(rest.first(), Some(b':' | b'=' | b'>'))) && next {
+            return k;
+        }
+        k += n;
+    }
+    k
+}
+
 /// End of a value without quotes. Passwords hold any punctuation, so a character
 /// that can end a value does so only when what follows fits, see `ends_here`.
+///
+/// The name of the next secret does not belong to it, whatever stands between them.
 fn unquoted_end(s: &[u8], from: usize) -> usize {
-    from + (from..s.len()).take_while(|&j| s[j] > b' ' && !ends_here(s, j)).count()
+    let end = from + (from..s.len()).take_while(|&j| s[j] > b' ' && !ends_here(s, j)).count();
+    next_name(s, from, end).unwrap_or(end)
+}
+
+/// Where the name begins that ends a value without a space in front of it: `x\ntoken: y`, `x<br>token = y`,
+/// `x\n{'value': 'y'`, `x\n--token y`. Otherwise the name would be removed, and its value would stay.
+fn next_name(s: &[u8], from: usize, end: usize) -> Option<usize> {
+    let quote = |b: &u8| matches!(b, b'"' | b'\'' | b'`' | b'\\');
+    // `secrets:\n` in front of an indented line.
+    let mut to = end;
+    while to > from + 1 && matches!(s[to - 1], b'n' | b'r' | b't') && s[to - 2] == b'\\' {
+        to -= 2;
+        to -= s[from..to].iter().rev().take_while(|b| **b == b'\\').count();
+    }
+    let signs = s[from..to].iter().rev().take_while(|b| matches!(b, b':' | b'=' | b'>')).count();
+    let mut rest = &s[end..];
+    // "api key: x"
+    let key = signs == 0 && to == end && rest.get(..4).is_some_and(|w| w.eq_ignore_ascii_case(b" key"));
+    rest = &rest[if key { 4 } else { 0 }..];
+    rest = &rest[rest.iter().take(4).take_while(|b| quote(b)).count()..];
+    rest = &rest[rest.iter().take(2).take_while(|b| matches!(b, b' ' | b'\t')).count()..];
+    let separated = signs > 0 || matches!(rest.first(), Some(b':' | b'=')) || rest.starts_with("：".as_bytes());
+    to -= signs;
+    to -= s[from..to].iter().rev().take_while(|b| quote(b)).count();
+    let native = NATIVE_KEYS.iter().find(|k| s[from..to].ends_with(k.as_bytes())).filter(|_| separated);
+    let mut at = match native {
+        Some(k) => to - k.len(),
+        None => {
+            let mut at = to - s[from..to].iter().rev().take(LOOK).take_while(|b| wordy(**b)).count();
+            // The n of `\ntoken`.
+            at += usize::from(at > from && s[at - 1] == b'\\' && matches!(s.get(at), Some(b'n' | b'r' | b't')));
+            let name = &s[at.min(to)..to];
+            let secret = is_secret_key(name) || key && is_secret_key(&s[at.min(to)..end + 4]);
+            let member = is_value(name) || is_name(name);
+            if !(separated && (secret || member) || name.starts_with(b"--") && secret) {
+                return None;
+            }
+            at
+        }
+    };
+    // What belongs to the next name: its quote, the line break, and the bracket.
+    loop {
+        let text = &s[from..at];
+        let escape = matches!(text, [.., b'\\', b'n' | b'r' | b't']);
+        match text.last() {
+            _ if escape => at -= 2,
+            Some(b) if quote(b) || matches!(b, b'{' | b'[') => at -= 1,
+            _ => return Some(at),
+        }
+    }
 }
 
 /// Whether the punctuation at `j` belongs to the text around a value:

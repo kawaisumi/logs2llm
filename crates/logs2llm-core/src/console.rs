@@ -199,9 +199,13 @@ impl Keeper {
     /// `password="` could hide the error below it.
     fn blocks(&self, key: &[bool]) -> Vec<Block> {
         const LINES: usize = 64;
+        /// A block of long lines ends earlier, but never so early that it has no overlap: a pair with one
+        /// long line would be torn apart.
         const BYTES: usize = 16 * 1024;
-        /// Lines that the next block repeats, so that no pair is torn apart.
-        const OVERLAP: usize = 8;
+        const SOME: usize = 2 * OVERLAP + 1;
+        /// Lines that the next block repeats, so that no pair is torn apart. The second half of them
+        /// belongs to that block, because a name can also stand below its value.
+        const OVERLAP: usize = 16;
         let n = self.ends.len();
         let mut out = vec![Block { start: 0, len: 0 }; n];
         let mut start = 0;
@@ -209,17 +213,20 @@ impl Keeper {
             let mut bytes = self.bare(start).len();
             let mut end = start + 1;
             let mut linked = false;
-            while end < n && end - start < LINES && bytes < BYTES && !key[end] && !self.independent(end) {
+            while end < n
+                && end - start < LINES
+                && (bytes < BYTES || end - start < SOME)
+                && !key[end]
+                && !self.independent(end)
+            {
                 bytes += self.bare(end).len();
-                if bytes > BYTES {
-                    break;
-                }
                 linked |= redact::may_continue(self.message(end - 1), self.message(end));
                 end += 1;
             }
-            let full = end < n && !key[end] && end - start > 2 * OVERLAP && !self.independent(end);
+            let full = end < n && !key[end] && end - start >= SOME && !self.independent(end);
             let len = if linked { end - start } else { 1 };
-            for (i, b) in out[start..end].iter_mut().enumerate().filter(|b| b.1.len == 0) {
+            let own = if full { end - OVERLAP / 2 } else { end };
+            for (i, b) in out[start..own].iter_mut().enumerate().filter(|b| b.1.len == 0) {
                 *b = if linked { Block { start, len } } else { Block { start: start + i, len: 1 } };
             }
             start = if full { end - OVERLAP } else { end };

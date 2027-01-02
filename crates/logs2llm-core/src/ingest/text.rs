@@ -166,6 +166,8 @@ pub fn same_message(before: &[u8], line: &[u8]) -> Option<usize> {
     }
     let start = android_text(line)?;
     let goes_on = matches!(line.get(start)?, b' ' | b'\t' | b'-' | b'"' | b'\'' | b'}' | b']' | b')' | b'<');
+    // The value to a "name: password" in the entry before.
+    let goes_on = goes_on || line[start..].starts_with(b"value:");
     (goes_on && before.starts_with(&line[..start])).then_some(start)
 }
 
