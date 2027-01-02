@@ -938,7 +938,6 @@ fn time_grows_linearly() {
         "K: null, ",
         "K: [a, ",
         "K={",
-        "K=[",
         "\"K\":{",
         "K=//\"[",
         "K://a\"=",
@@ -964,6 +963,11 @@ fn time_grows_linearly() {
         "name=\\a\\a\\a\\a\\a\\a\\a\\a\\avalue=",
         "key=/GetOrder1History2ById3ForUser4Cookie=\"a",
         "-eyJ=\"a =': [PWD://",
+        "\"AUTH\"]:[(,",
+        "\"auth\"]=>[Some(%3D'",
+        "_auth==\n  - [>//#",
+        "_auth=\"\"\"[",
+        "<_auth><![CDATA[{",
         "PWD=/a/b'",
     ];
     let units: Vec<String> = units.chain(pem).chain(solid.map(String::from)).collect();
@@ -1020,8 +1024,39 @@ fn time_grows_linearly() {
         }
         unit
     };
-    let random: Vec<String> = (0..if cfg!(debug_assertions) { 300 } else { 2500 }).map(random).collect();
-    let jobs: Vec<(&str, &String)> = jobs.into_iter().chain(random.iter().map(|u| (places[0], u))).collect();
+    let rows = if cfg!(debug_assertions) { 300 } else { 2500 };
+    let mut random: Vec<String> = (0..rows).map(random).collect();
+    // What is skipped between a name and its value, in any order. An object below `auth` was read to its end and then
+    // rejected, and a fix for the plain notation left all of these.
+    let opens = [
+        "]",
+        "[",
+        "[",
+        "(",
+        "{",
+        "=",
+        ":",
+        "=>",
+        "\n  - ",
+        "\"",
+        "'",
+        "\\",
+        "Some(",
+        "%3D",
+        "\"\"\"",
+        "<![CDATA[",
+        ",",
+        "#",
+    ];
+    let owners =
+        ["_auth", "\"auth\"", "\"AUTH\"", "'auth'", "<_auth>", "<key>_auth</key><string>", "--_auth", "['_auth'"];
+    random.extend((0..rows / 4).map(|k| {
+        let name = if k % 4 == 0 { NAMES[dice(NAMES.len())] } else { owners[dice(owners.len())] };
+        (0..2 + dice(5)).fold(name.to_string(), |unit, _| unit + opens[dice(opens.len())])
+    }));
+    // Escaped text is decoded first, and its line breaks are real then.
+    let random = random.iter().enumerate().map(|(k, u)| (places[if k > rows && k % 2 == 0 { 2 } else { 0 }], u));
+    let jobs: Vec<(&str, &String)> = jobs.into_iter().chain(random).collect();
     let n = jobs.len();
     let queue = std::sync::Mutex::new(jobs);
     let slow = std::sync::Mutex::new(Vec::new());
@@ -1043,8 +1078,10 @@ fn time_grows_linearly() {
                 let Some((place, unit)) = queue.lock().unwrap().pop() else { return };
                 // Another program can disturb one measurement, not three.
                 let grows = |_| {
-                    let (a, b) = (seconds(place, unit, small), seconds(place, unit, small * TIMES));
-                    (b > 0.05 && b > a * TIMES as f64 * 3.0).then_some((a, b))
+                    let a = seconds(place, unit, small);
+                    // A quarter first: the whole takes minutes if something is wrong.
+                    let found = [TIMES / 4, TIMES].into_iter().map(|n| (n, seconds(place, unit, small * n)));
+                    found.filter(|(n, b)| *b > 0.05 && *b > a * *n as f64 * 3.0).map(|(_, b)| (a, b)).next()
                 };
                 let all: Option<Vec<_>> = (0..3).map(grows).collect();
                 if let Some(times) = all {

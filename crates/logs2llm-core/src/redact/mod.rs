@@ -1423,6 +1423,7 @@ fn auth_value(s: &[u8], lead: usize, i: usize, end: usize) -> Option<(usize, usi
         return None;
     }
     let (start, stop) = value_after(s, lead, end, b"_auth")?;
+    // `value_after` decides the same before it reads on. This is only the last word.
     (!harmless(&s[start..stop]) && !matches!(s[start], b'{' | b'[')).then_some((start, stop))
 }
 
@@ -1506,6 +1507,9 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         return None;
     }
     let before = i.checked_sub(1).map(|p| s[p]);
+    // An object below "auth" has names of its own and is no value. Asked wherever a value begins, before it is read to
+    // its end: a line can hold this name many times.
+    let settings = |at: usize| key == b"_auth" && matches!(s.get(at), Some(b'{' | b'['));
     // --token x, -storepass x, aws configure set aws_secret_access_key x
     let flag = s[..i].ends_with(b"--")
         || before == Some(b'-') && (i == 1 || matches!(s[i - 2], b' ' | b'"' | b'\''))
@@ -1540,11 +1544,17 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     }
     if let Some(at) = element(s, i, j).map(|at| child(s, at)) {
         let text = s[at..].strip_prefix(b"<![CDATA[").map_or(at, |_| at + 9);
+        if settings(text) {
+            return None;
+        }
         let len = if text > at { memchr::memmem::find(&s[text..], b"]]>") } else { memchr::memchr(b'<', &s[text..]) };
         let len = len.unwrap_or(s.len() - text);
         return (len > 0).then_some((text, text + len));
     }
     if let Some(at) = attribute(s, i, j) {
+        if settings(at) || s[at..].starts_with(b"<![CDATA[") && settings(at + 9) {
+            return None;
+        }
         if s[at..].starts_with(b"<![CDATA[") {
             let end = memchr::memmem::find(&s[at..], b"]]>").map_or(s.len(), |p| at + p);
             return (end > at + 9).then_some((at + 9, end));
@@ -1567,6 +1577,9 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             return None;
         }
         let text = open + memchr::memchr(b'>', &s[open..s.len().min(open + 100)])? + 1;
+        if settings(text) {
+            return None;
+        }
         let len = memchr::memchr(b'<', &s[text..]).unwrap_or(s.len() - text);
         return (len > 0).then_some((text, text + len));
     }
@@ -1603,6 +1616,10 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
             return None;
         }
         if s.get(j) == Some(&b'\n') {
+            let item = j + 1 + indent(s, j + 1);
+            if s[item..].starts_with(b"- ") && settings(item + 2) {
+                return None;
+            }
             match value_below(s, i, j + 1, matches!(before, Some(b'"' | b'\''))) {
                 Below::At(at) => j = at,
                 Below::List(start, end) => return Some((start, end)),
@@ -1640,11 +1657,17 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
     }
     if separated && listed.is_none() {
         j = literal(s, j);
+        if settings(j) {
+            return None;
+        }
         if let Some(end) = call_end(s, j) {
             return Some((j, end));
         }
         // """x"""
         if let Some(q @ (b"\"\"\"" | b"'''")) = s.get(j..j + 3) {
+            if settings(j + 3) {
+                return None;
+            }
             let text = &s[j + 3..s.len().min(j + 4096)];
             let len = memchr::memmem::find(text, q)
                 .or_else(|| memchr::memchr(b'\n', text))
@@ -1667,8 +1690,7 @@ fn value_after(s: &[u8], i: usize, key_end: usize, key: &[u8]) -> Option<(usize,
         }
     }
     let first = *s.get(j)?;
-    // An object of settings has names of its own. Decided before it is read to its end.
-    if key == b"_auth" && matches!(first, b'{' | b'[') {
+    if settings(j) {
         return None;
     }
     let lower = key.to_ascii_lowercase();

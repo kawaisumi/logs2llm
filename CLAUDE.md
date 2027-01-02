@@ -85,6 +85,8 @@ Name the test in the rule. Each rule below came from a real bug.
     value (`kinds`, `ends`). A new place where text is searched goes into `places` of `masking_grid.rs::time_grows_linearly`.
     Scanning back to the start of a line counts as work that grows (see rule 7). So does reading a run to its end and then deciding
     that it is no secret: decide on the fixed window first. Runs without a space, such as `/Id/Id/Id`, are in `solid`.
+    Decide it at every place where a value can begin, not only behind the plain `name=`: a bracket, a wrapper or the dash of a
+    list can stand between (`opens`).
     Two rounds later the same again, so the test also draws random rows of names and signs (`LOGS2LLM_SEED` for others). Before a
     release, run it with some new seeds. What was read to its end is hidden whole or never read: a search that returns less than it
     read begins again at the next name.
