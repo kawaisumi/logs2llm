@@ -1148,6 +1148,20 @@ fn every_layout_beside_ordinary_lines() {
 fn a_value_below_its_name_in_escaped_text() {
     let secret = ["Kx7", "vQ2mPz9"].concat();
     let (mut leaks, mut lost, mut n) = (Vec::new(), Vec::new(), 0);
+    // A first word that looks like a secret is one, whatever follows. Without digits or signs, it may be a sentence.
+    for line in [
+        r#"web-1  | {"msg":"token:\nV expires in 3600"}"#,
+        r#"{"msg":"password:\nV user: bob"}"#,
+        r#"got "api_key:\r\nV region eu""#,
+        r"password:\nV is the new one",
+    ] {
+        for value in [&secret, "ab$cdef", "a!b@cdef"] {
+            let log = line.replace('V', value) + "\nINFO end\n";
+            if outputs(&log).iter().any(|o| o.contains(value)) {
+                leaks.push(log);
+            }
+        }
+    }
     let layouts = [
         "K:\n  V",
         "K:\n  V\n",
@@ -1236,6 +1250,7 @@ fn combinations_of_everything_stay_hidden() {
         "[\"@\", 1]",
         "{\"a\":{\"b\":\"@\"},\"c\":1}",
         "got b'@'",
+        "{'msg': '@', 'n': 1}",
     ];
     let (mut leaks, mut all) = (Vec::new(), if cfg!(debug_assertions) { 3_000 } else { 30_000 });
     let count = all;
@@ -1260,9 +1275,18 @@ fn combinations_of_everything_stay_hidden() {
         // As Python does.
         let wrap = if text.contains('\'') { wrap.replace('\'', "\"") } else { wrap.to_string() };
         let times = if wrap == "@" { 0 } else { 1 + dice(3) };
-        for _ in 0..times {
-            let quoted = serde_json::to_string(&text).unwrap();
-            text = quoted[1..quoted.len() - 1].to_string();
+        for k in 0..times {
+            // Python leaves a `"` as it is between single quotes.
+            let python = k + 1 == times && wrap.contains("'@'");
+            text = match python {
+                true => [("\\", "\\\\"), ("\n", "\\n"), ("\r", "\\r"), ("\t", "\\t")]
+                    .iter()
+                    .fold(text, |t, (from, to)| t.replace(from, to)),
+                false => {
+                    let quoted = serde_json::to_string(&text).unwrap();
+                    quoted[1..quoted.len() - 1].to_string()
+                }
+            };
         }
         let text = wrap.replace('@', &text);
         let (before, after) =
@@ -1342,4 +1366,55 @@ fn ordinary_text_stays_when_it_is_escaped() {
         }
     }
     fail_on(lost, n);
+}
+
+/// A log is many lines, and the lines beside a line are read with it. One long line does not show what that costs.
+#[test]
+fn many_lines_cost_no_more_than_one() {
+    let mut slow = Vec::new();
+    let extra =
+        ["value:key=\"\\\\\\\\n{", "name: a value: b\\n", "K: a\\\\n'b' ", "value: {\\\"a\\\":\\n", "K:\\n- value: "];
+    let all: Vec<String> = STYLES.iter().chain(&extra).map(|s| fill(s, "token", "a") + " ").collect();
+    let step = if cfg!(debug_assertions) { 5 } else { 1 };
+    for unit in all.iter().rev().step_by(step) {
+        for length in [340, 6_800] {
+            let line = unit.repeat(length / unit.len() + 1) + "\n";
+            let log = line.repeat(100_000 / line.len() + 1);
+            let seconds = || {
+                let t = std::time::Instant::now();
+                let mut a = Analyzer::new(Config::default());
+                a.feed(log.as_bytes()).unwrap();
+                a.finish();
+                t.elapsed().as_secs_f64() * 1e6 / log.len() as f64
+            };
+            let best = (0..3).map(|_| seconds()).fold(f64::MAX, f64::min);
+            println!("{best:.2} s for 1 MB of lines with {length} bytes: {unit}");
+            if best > if cfg!(debug_assertions) { 40.0 } else { 2.5 } {
+                slow.push(format!("{best:.1} s for 1 MB of lines with {length} bytes: {unit}"));
+            }
+        }
+    }
+    fail_on(slow, all.len() * 2);
+}
+
+/// A message that was hidden together with the lines below it still has fields that point into the original text.
+#[test]
+fn fields_of_a_hidden_message_stay_hidden() {
+    let tag = "<property name='DB_PASSWORD' type='x'>leakzq</property>";
+    for text in [
+        format!("{tag} {{\"value\":\"leakzq\",\"name\":\"api_key\"}} {tag}"),
+        format!("-D_secret=leakzq\n\n{tag}\n\n{{\"value\":\"leakzq\",\"name\":\"api_key\"}}\n\n{tag}\n\ndebug"),
+    ] {
+        for times in 1..4 {
+            let text = (0..times).fold(text.clone(), |t, _| {
+                let quoted = serde_json::to_string(&t).unwrap();
+                quoted[1..quoted.len() - 1].to_string()
+            });
+            let line = format!("2026-05-01T10:00:00.123Z ERROR shop::svc: {{\"msg\":\"{text}\"}}");
+            let log = format!("    key0: v\n    {line}\n    done {}\n", "w1 ".repeat(1_000));
+            for (k, out) in outputs(&log).iter().enumerate() {
+                assert!(!out.contains("leakzq"), "{line} in output {k}");
+            }
+        }
+    }
 }

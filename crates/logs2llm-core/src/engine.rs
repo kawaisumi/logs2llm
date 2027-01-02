@@ -442,13 +442,15 @@ impl Analyzer {
             let lines: Vec<&[u8]> = [&head[list..]].into_iter().chain(e.body.split(|&b| b == b'\n').take(6)).collect();
             joint = [&head[..list], &redact::redact_lines(&lines)[0]].concat();
         }
+        // The fields of the event still point into the text as it was.
+        let hidden = !joint.is_empty() && joint != head;
         let head = if joint.is_empty() { head } else { &joint };
         self.masked.run(head);
         let signature = stack::signature(&body);
         let key = Drain::key(e.level, signature, &self.masked);
-        let mut secret = false;
-        // The message was searched for secrets and has none.
-        let mut checked = false;
+        let mut secret = hidden;
+        // Whether the message is free of secrets, if that is known.
+        let mut checked = if hidden { Some(false) } else { None };
         let (id, new) = match self.drain.cached(key) {
             Some(id) => (id, false),
             None => {
@@ -456,8 +458,8 @@ impl Analyzer {
                 if let Cow::Owned(clean) = self.redact_message(head) {
                     self.masked.run(&clean);
                     secret = true;
-                } else {
-                    checked = true;
+                } else if !hidden {
+                    checked = Some(true);
                 }
                 self.drain.insert(key, e.level, signature, e.exact, &self.masked)
             }
@@ -540,7 +542,7 @@ impl Analyzer {
     }
 
     /// Records the values of the variable parts and fields of one event.
-    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8], side: Side, checked: bool) {
+    fn observe_values(&mut self, id: usize, e: &Event, head: &[u8], side: Side, checked: Option<bool>) {
         let config = &self.config;
         let s = &mut self.stats[id];
         let earlier = s.count[side as usize];
@@ -549,8 +551,8 @@ impl Analyzer {
         let mut hint = 0;
         // The same words can hold a secret this time, such as a card number.
         let clean = OnceCell::new();
-        if checked {
-            let _ = clean.set(true);
+        if let Some(checked) = checked {
+            let _ = clean.set(checked);
         }
         let clean = || *clean.get_or_init(|| !config.redact || matches!(redact::redact_line(head), Cow::Borrowed(_)));
         let origin = e.origin.iter().map(|(k, v)| (k.as_bytes(), *v));
@@ -600,7 +602,7 @@ impl Analyzer {
                 row.observe(slots, at, &o, || {
                     let known = safe.get_or_init(|| {
                         let mut known = Vec::new();
-                        if !checked && config.redact {
+                        if checked != Some(true) && config.redact {
                             if let Cow::Owned(clean) = redact_message(config, head) {
                                 json::embedded(&clean, |n, k, v| known.push((n, k.to_vec(), v.to_vec())));
                                 return Some(known);

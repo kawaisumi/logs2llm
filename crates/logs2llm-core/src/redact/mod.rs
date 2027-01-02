@@ -460,19 +460,24 @@ pub const SWALLOWED: &[u8] = b"\0";
 /// Only lines that plainly belong to a secret are removed whole: nobody should
 /// be able to hide the lines below by printing `password="`.
 pub fn redact_lines(lines: &[&[u8]]) -> Vec<Vec<u8>> {
-    if lines.len() > 1 {
-        if let Cow::Owned(clean) = redact_with(&lines.join(&b'\n'), true) {
-            let mut out: Vec<Vec<u8>> = clean.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
-            if out.len() == lines.len() {
-                // The indentation decides what a line belongs to.
-                for (new, old) in out.iter_mut().zip(lines).filter(|(new, _)| new.starts_with(b"<REDACTED")) {
-                    new.splice(0..0, old[..indent(old, 0)].iter().copied());
-                }
-                return out;
-            }
-        }
+    redact_joined(lines).unwrap_or_else(|| lines.iter().map(|l| redact(l).into_owned()).collect())
+}
+
+/// The same, or `None` when the lines show nothing more together than each alone.
+pub fn redact_joined(lines: &[&[u8]]) -> Option<Vec<Vec<u8>>> {
+    if lines.len() < 2 {
+        return None;
     }
-    lines.iter().map(|l| redact(l).into_owned()).collect()
+    let Cow::Owned(clean) = redact_with(&lines.join(&b'\n'), true) else { return None };
+    let mut out: Vec<Vec<u8>> = clean.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect();
+    if out.len() != lines.len() {
+        return None;
+    }
+    // The indentation decides what a line belongs to.
+    for (new, old) in out.iter_mut().zip(lines).filter(|(new, _)| new.starts_with(b"<REDACTED")) {
+        new.splice(0..0, old[..indent(old, 0)].iter().copied());
+    }
+    Some(out)
 }
 
 /// Whether `line` may hold the value for a name in the line before it, or the
@@ -670,13 +675,14 @@ fn decoded(s: &[u8], before: Option<&[usize]>) -> Option<(Vec<u8>, Vec<usize>)> 
         let letter = |p: usize| s.get(p).is_some_and(u8::is_ascii_alphanumeric);
         i > 0 && letter(i + 1) && (s[i - 1] == b'&' || i > 1 && letter(i - 1) && letter(i - 2))
     };
-    // Whether a quote was opened that stays as it is.
-    let mut open = false;
+    // For `"` and `'`: whether one was opened that stays as it is, and whether one encloses the text here.
+    let (mut open, mut around) = ([false; 2], [false; 2]);
     // Each text between two quotes is read once.
     let wraps = |i: usize| {
-        let mut signs = memchr::memchr2_iter(b'\\', b'\'', &s[i + 1..]).map(|p| i + 1 + p);
-        signs.find(|&p| s[p] == b'\'' || escape(p)).is_some_and(|p| s[p] == b'\\')
+        let mut signs = memchr::memchr2_iter(b'\\', s[i], &s[i + 1..]).map(|p| i + 1 + p);
+        signs.find(|&p| s[p] == s[i] || escape(p)).is_some_and(|p| s[p] == b'\\')
     };
+    let closes = |i: usize| s.get(i + 1).is_none_or(|b| b",)}]; \n:\"".contains(b));
     let mut i = 0;
     while i < s.len() {
         // `\\r\\n` is one line break, as in a file.
@@ -689,11 +695,26 @@ fn decoded(s: &[u8], before: Option<&[usize]>) -> Option<(Vec<u8>, Vec<usize>)> 
                 b't' => (b'\t', 2),
                 b => (b, 2),
             },
-            b'"' => (b'\n', 1),
-            b'\'' if !inner(i) && !std::mem::take(&mut open) => {
-                // Only around an escaped text: `('a', 'b')` is a part of it.
-                open = !wraps(i);
-                (if open { b'\'' } else { b'\n' }, 1)
+            // Python does not escape a `"` between single quotes.
+            b'"' if !around[1] => (b'\n', 1),
+            // `\\\\"` there is a quote that was escaped in the text itself.
+            q @ (b'"' | b'\'') if around[1] && out.last() == Some(&b'\\') => (q, 1),
+            b'\'' if inner(i) => (b'\'', 1),
+            q @ (b'"' | b'\'') => {
+                // Only the quotes around an escaped text go: `('a', 'b')` is a part of it.
+                let k = usize::from(q == b'\'');
+                if std::mem::take(&mut open[k]) {
+                    (q, 1)
+                } else if around[k] && closes(i) {
+                    around[k] = false;
+                    (b'\n', 1)
+                } else if wraps(i) {
+                    around[k] = true;
+                    (b'\n', 1)
+                } else {
+                    open[k] = true;
+                    (q, 1)
+                }
             }
             b => (b, 1),
         };
@@ -796,7 +817,22 @@ struct Runs {
     at: Option<usize>,
     /// The text consists of lines that must stay apart.
     lines: bool,
+    /// Where members name a secret, in order. Searched once, when the first value is found.
+    members: Option<Vec<usize>>,
 }
+
+impl Runs {
+    /// Whether a member around `i` names a secret, as far as `sibling_names_secret` and `tag_names_secret` look. Most
+    /// have none, and looking for the ends of an object at every value is slow.
+    fn named_near(&mut self, s: &[u8], i: usize) -> bool {
+        let members = self.members.get_or_insert_with(|| secret_members(s).collect());
+        let next = members.partition_point(|m| *m + FAR < i);
+        members.get(next).is_some_and(|m| *m < i + FAR)
+    }
+}
+
+/// How far the name of a value can be from it within an object or a tag.
+const FAR: usize = 512;
 
 /// Credentials show their nature within this many bytes.
 const LOOK: usize = 64;
@@ -883,7 +919,6 @@ pub fn names_secret(object: &[u8]) -> bool {
 /// The same for objects inside any text. Looks from the `value` member at `i`
 /// to both ends of the object, within limits.
 fn sibling_names_secret(s: &[u8], i: usize) -> bool {
-    const FAR: usize = 512;
     let mut depth = 0;
     let open = s[..i].iter().rev().take(FAR).position(|b| match b {
         b'}' => {
@@ -916,20 +951,29 @@ fn sibling_names_secret(s: &[u8], i: usize) -> bool {
 
 /// Whether one of the members or attributes is `name="password"` or the like.
 fn member_names_secret(object: &[u8]) -> bool {
+    secret_members(object).next().is_some()
+}
+
+/// Where the members begin that name a secret.
+fn secret_members(s: &[u8]) -> impl Iterator<Item = usize> + '_ {
     let mut at = 0;
-    while at < object.len() {
-        let n = object[at..].iter().take_while(|&&b| wordy(b)).count();
-        if n > 0 && is_name(&object[at..at + n]) {
-            let rest = &object[at + n..];
+    std::iter::from_fn(move || {
+        while at < s.len() {
+            let start = at;
+            let n = s[at..].iter().take_while(|&&b| wordy(b)).count();
+            at += n + 1;
+            if n == 0 || !is_name(&s[start..start + n]) {
+                continue;
+            }
+            let rest = &s[start + n..];
             let gap = rest.iter().take(12).take_while(|b| b" \"'`$@\\:=>\n\t".contains(b)).count();
             let path = rest[gap..].iter().take(96).take_while(|&&b| wordy(b) || b"/+%\\:?=&@".contains(&b)).count();
             if rest[..gap].iter().any(|b| matches!(b, b':' | b'=')) && path_names_secret(&rest[gap..gap + path]) {
-                return true;
+                return Some(start);
             }
         }
-        at += n + 1;
-    }
-    false
+        None
+    })
 }
 
 /// Whether the last part of a path is the name of a secret: `/app/db_password`, `arn:x:parameter/app/token`.
@@ -1289,8 +1333,7 @@ fn keyed_value(s: &[u8], mut i: usize, runs: &mut Runs) -> Option<(usize, usize)
             // A lone letter only as a member. It is common, and the search is slow.
             && (key.len() > 1 || start > 0 && matches!(s[start - 1], b'"' | b'\'' | b'{' | b','))
             && (named_secret(&s[..i])
-                || sibling_names_secret(s, i)
-                || tag_names_secret(s, i)
+                || runs.named_near(s, i) && (sibling_names_secret(s, i) || tag_names_secret(s, i))
                 || line_names_secret(s, i));
     if secret {
         value_after(s, lead, end, if escaped() { &key[1..] } else { key })
@@ -1903,6 +1946,11 @@ fn value_below(s: &[u8], i: usize, next: usize, quoted: bool) -> Below {
     let string = matches!(line.first(), Some(b'"' | b'\'' | b'[' | b'{'));
     // YAML allows the items of a list right below their key.
     let list = line.starts_with(b"- ") && ends_a_front(own);
+    // "token:\nx7Q.. expires in 3600": `bounded` keeps this to lines of one text, not of a log.
+    let word = &line[..line.iter().take(LOOK).take_while(|b| **b > b' ').count()];
+    if !string && !explains(line) && looks_secret(word) && !word.ends_with(b":") && !word.contains(&b'=') {
+        return Below::At(at);
+    }
     if line.is_empty() || !(deeper || quoted && string || list) {
         return Below::Nothing;
     }
@@ -1946,13 +1994,28 @@ fn before_break(value: &[u8]) -> &[u8] {
     &value[..end - value[..end].iter().rev().take_while(|b| **b == b'\\').count()]
 }
 
+/// Whether a word below the name of a secret is rather its value than the start of a sentence.
+fn looks_secret(word: &[u8]) -> bool {
+    let digits = word.iter().any(u8::is_ascii_digit) && word.iter().any(u8::is_ascii_alphabetic);
+    let signs = word.iter().any(|b| !b.is_ascii_alphanumeric() && *b < 0x80 && !b"_-.,:/()".contains(b));
+    word.len() >= 6 && (digits || signs)
+}
+
 /// Whether an escaped line break at `j` begins a line of several words, as in `"Enter password:\n  host: x"`. The
-/// decoded text shows whether that is a value. A single word may be a password that begins with a backslash.
+/// decoded text shows whether that is a value. A single word may be a password that begins with a backslash, and a first
+/// word with digits or signs in it may be one, too: `"token:\nx7Q.. expires in 3600"`.
 fn line_follows(s: &[u8], j: usize) -> bool {
     let signs = s[j..].iter().take(8).take_while(|b| **b == b'\\').count();
-    signs > 0
-        && matches!(s.get(j + signs), Some(b'n' | b'r'))
-        && s[j + signs..].iter().take(LOOK).find(|b| matches!(b, b'\\' | b'"' | b'\'' | b' ' | b'\n')) == Some(&b' ')
+    if signs == 0 || !matches!(s.get(j + signs), Some(b'n' | b'r')) {
+        return false;
+    }
+    let mut at = j + signs + 1;
+    if s[at..].starts_with(&s[j..j + signs]) && s.get(at + signs) == Some(&b'n') {
+        at += signs + 1;
+    }
+    let near = &s[at..s.len().min(at + LOOK)];
+    let Some(end) = near.iter().position(|b| matches!(b, b'\\' | b'"' | b'\'' | b' ' | b'\n')) else { return false };
+    near[end] == b' ' && !looks_secret(&near[..end])
 }
 
 /// The shell's `PWD=/srv/app`. In a connection string more settings follow.
@@ -2102,7 +2165,6 @@ fn attribute(s: &[u8], i: usize, j: usize) -> Option<usize> {
 
 /// The attributes of `<input value="x" name="password">`, in any order.
 fn tag_names_secret(s: &[u8], i: usize) -> bool {
-    const FAR: usize = 512;
     let edge = |b: &u8| matches!(b, b'<' | b'>');
     let Some(open) = s[..i].iter().rev().take(FAR).position(edge).filter(|&p| s[i - p - 1] == b'<') else {
         return false;

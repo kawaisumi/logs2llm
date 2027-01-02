@@ -86,6 +86,8 @@ Name the test in the rule. Each rule below came from a real bug.
     Two rounds later the same again, so the test also draws random rows of names and signs (`LOGS2LLM_SEED` for others). Before a
     release, run it with some new seeds. What was read to its end is hidden whole or never read: a search that returns less than it
     read begins again at the next name.
+    Time linear in the length can still be ten times too much: a line is read with the one before it. One long line does not show
+    that, many lines do. Test: `masking_grid.rs::many_lines_cost_no_more_than_one`.
 20. **Never say "nothing" about something that was not looked at.** A clean report is a claim: "no errors" for a log whose levels
     are unknown, "nothing changed" while traffic fell by 95%, an access log without its last fields. Recognize it, or say in the
     report that it was left out. Tests: `acceptance.rs::unknown_levels_are_admitted`, `log_writers_are_recognized`,
@@ -144,7 +146,8 @@ Name the test in the rule. Each rule below came from a real bug.
     long lines had each passed alone. A new one goes into the lists, and the random test combines it with the rest. Before a
     release, run it with new seeds (`LOGS2LLM_SEED`).
     Escaped text needs no rules of its own: `redact::decoded` searches what it stands for with the same code as plain text. Do
-    not write another `escaped_…` function for a notation. Tests: `masking_grid.rs::combinations_of_everything_stay_hidden`,
+    not write another `escaped_…` function for a notation. A test writes text the way the real program does: `"` replaced for
+    `'` hid that Python leaves `"` as it is between single quotes. Tests: `masking_grid.rs::combinations_of_everything_stay_hidden`,
     `a_value_below_its_name_in_escaped_text`, and for the other direction `ordinary_text_stays_when_it_is_escaped`.
 30. **A block of lines may not end where a name or a value is still open**, whatever limit ends it. Test lines longer than every limit, too.
     Tests: `masking_grid.rs::a_block_never_ends_between_a_name_and_its_value`, `long_lines_keep_their_neighbors`.

@@ -239,14 +239,15 @@ impl Grouper {
             before.drain(..text::own_text(&before));
             let h = text::parse(line, &mut { 2000 });
             if h.ts.is_none() && h.msg == 0 && h.access.is_none() {
-                clean = redact::redact_lines(&[&before, line]).pop().filter(|c| c != line);
+                let joined = |lines: &[&[u8]]| redact::redact_joined(lines)?.pop();
+                clean = joined(&[&before, line]).filter(|c| c != line);
                 // What the line hides by itself is hidden with its event. Hiding "api_keys = [" or "password: |" here would
                 // show the lines below.
                 clean = clean.filter(|c| redact::redact_lines(&[b"", line]).pop().as_ref() != Some(c));
                 let open = line.trim_ascii_end().last().is_some_and(|b| b":|>-+[{(=".contains(b));
                 if open && redact::names_value(line) {
                     let probe = b"  \"x7Q\"";
-                    let found = redact::redact_lines(&[&before, line, probe]).pop();
+                    let found = joined(&[&before, line, probe]);
                     self.below = found.is_some_and(|f| f != probe).then_some((0, 0));
                 }
             }
